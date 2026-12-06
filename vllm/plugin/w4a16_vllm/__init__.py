@@ -7,11 +7,13 @@ Covers AWQ (AutoAWQLinearMethod: 4-bit, zero points) and GPTQ (AutoGPTQLinearMet
 desc_act=False; vLLM 0.34 rejects act-order checkpoints itself).
 
   * process_weights_after_loading: converts the checkpoint tensors to our layout (w [N, K/2] uint8 +
-    packed bf16-scale/zero meta), then frees the originals: weight memory is the same as stock vLLM.
-    Tunes a kernel config per (shape, M bucket, dtype), cached in a JSON file.
-  * apply: every M goes through the opaque custom op `w4a16::linear`, which picks GEMV / MFMA / dense
-    (dequantize + hipBLASLt GEMM) from the tuned config at run time. The dispatch must be inside the op:
-    vLLM compiles one graph for all batch sizes, so a Python branch on M is decided once at trace time.
+    packed bf16-scale/zero meta; plus scales/zeros in the activation dtype when AITER is installed, ~2% of
+    the weight size), then frees the originals. Tunes a config per (shape, M bucket 1..16384, dtype),
+    cached in a JSON file, and pre-compiles the AITER variants it picked.
+  * apply: every M goes through the opaque custom op `w4a16::linear`, which picks the fastest measured path
+    for that M at run time: our GEMV / MFMA kernels, dequantize + hipBLASLt GEMM, or AITER's gemm_a16w4
+    (the kernel vllm-project/vllm#63280 selects on gfx942). The dispatch must be inside the op: vLLM
+    compiles one graph for all batch sizes, so a Python branch on M is decided once at trace time.
 
 Env: W4A16_HIP_DIR (folder with w4a16.py and libw4a16.so), W4A16_TUNE_CACHE.
 """
@@ -20,10 +22,11 @@ import json, logging, os, sys, threading
 import torch
 
 log = logging.getLogger("w4a16_vllm")
-M_BUCKETS = (1, 2, 3, 4, 8, 16, 32, 64)  # tuned; M > 64 always uses the dense path
+# Tuned batch sizes; a call with M tokens uses the config of the smallest bucket >= M (the last above it).
+M_BUCKETS = (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
 _HIP_DIR = os.environ.get("W4A16_HIP_DIR", "/workspace/w4a16_gapcheck/hip")
 _CACHE_PATH = os.environ.get("W4A16_TUNE_CACHE", "/workspace/w4a16_gapcheck/vllm/tune_cache.json")
-_CACHE_VERSION = 2  # bump when the candidate set changes (v2: MFMA for M <= 4, dense for M <= 64)
+_CACHE_VERSION = 3  # bump when the candidate set changes (v3: AITER gemm_a16w4 + buckets up to 16384)
 _lock = threading.Lock()
 _k = None          # the w4a16 module (lazy import)
 _tuned = {}        # "v,N,K,G,M,dtype" -> config
@@ -50,9 +53,7 @@ def _key(N, K, G, M, dtype):
 
 
 def _config(N, K, G, M, dtype):
-    if M > M_BUCKETS[-1]:
-        return {"dense": True}
-    b = next(b for b in M_BUCKETS if M <= b)
+    b = next((b for b in M_BUCKETS if M <= b), M_BUCKETS[-1])
     cfg = _tuned.get(_key(N, K, G, b, dtype))
     if cfg is not None and "R" in cfg and M > 4:  # GEMV handles M <= 4 only
         cfg = None
@@ -61,15 +62,19 @@ def _config(N, K, G, M, dtype):
 
 # ------------------------------------------------------------------ custom op
 @torch.library.custom_op("w4a16::linear", mutates_args=())
-def w4a16_linear(x: torch.Tensor, w: torch.Tensor, meta: torch.Tensor, group_size: int) -> torch.Tensor:
+def w4a16_linear(x: torch.Tensor, w: torch.Tensor, meta: torch.Tensor, group_size: int,
+                 s: torch.Tensor | None = None, z: torch.Tensor | None = None) -> torch.Tensor:
     k = _kernels()
     N, K = w.shape[0], w.shape[1] * 2
-    p = k.Prepared(w, meta, N, K, group_size)
-    return k.matmul(x, p, config=_config(N, K, group_size, x.shape[0], x.dtype))
+    p = k.Prepared(w, meta, N, K, group_size, s, z)
+    cfg = _config(N, K, group_size, x.shape[0], x.dtype)
+    if cfg is not None and cfg.get("aiter") and not k.aiter_usable(p, x.dtype):
+        cfg = {"dense": True}
+    return k.matmul(x, p, config=cfg)
 
 
 @w4a16_linear.register_fake
-def _(x, w, meta, group_size):
+def _(x, w, meta, group_size, s=None, z=None):
     return x.new_empty((x.shape[0], w.shape[0]))
 
 
@@ -107,7 +112,7 @@ def gptq_to_ours(qweight, scales):
 
 def _prepare(w, s, z, act_dtype):
     k = _kernels()
-    p = k.prepare(w, s, z)
+    p = k.prepare(w, s, z, keep_scales=act_dtype if k._aiter() is not None else None)
     if p.K % 128 or p.G % 128 or p.K % p.G:  # MFMA path needs K, G multiples of 128
         return None
     new = False
@@ -117,6 +122,7 @@ def _prepare(w, s, z, act_dtype):
             _tuned[key], us = k.tune(p, M, dtype=act_dtype)
             new = True
             log.info("w4a16: tuned N=%d K=%d M=%d %s -> %s (%.1f us)", p.N, p.K, M, act_dtype, _tuned[key], us)
+    _warm_aiter(k, p, act_dtype)
     if new:
         with _lock:
             try:
@@ -130,10 +136,30 @@ def _prepare(w, s, z, act_dtype):
     return p
 
 
+_warmed = set()
+
+
+def _warm_aiter(k, p, dtype):
+    """AITER's Triton kernel compiles per (config bucket, M == 1, M % 16 == 0): compile every variant a bucket
+    that picked AITER can hit now, not in the middle of serving (CUDA graphs only cover decode sizes)."""
+    prev = 0
+    for b in M_BUCKETS:
+        cfg = _tuned.get(_key(p.N, p.K, p.G, b, dtype))
+        key = (p.N, p.K, p.G, b, dtype)
+        if cfg and cfg.get("aiter") and key not in _warmed and k.aiter_usable(p, dtype):
+            for M in sorted({prev + 1, b, max(prev + 1, b - 1)}):
+                k.matmul(torch.zeros(M, p.K, device=p.w.device, dtype=dtype), p, config=cfg)
+            _warmed.add(key)
+        prev = b
+    torch.cuda.synchronize()
+
+
 def _install(layer, p, drop):
     """Attach our tensors to the layer and free the checkpoint tensors (names in `drop`)."""
     layer.w4a16_w = torch.nn.Parameter(p.w, requires_grad=False)
     layer.w4a16_meta = torch.nn.Parameter(p.meta, requires_grad=False)
+    layer.w4a16_s = None if p.s is None else torch.nn.Parameter(p.s, requires_grad=False)
+    layer.w4a16_z = None if p.z is None else torch.nn.Parameter(p.z, requires_grad=False)
     layer.w4a16_group = p.G
     for name in drop:
         if hasattr(layer, name):
@@ -148,7 +174,8 @@ def _act_dtype(layer, default):
 
 def _apply_ours(layer, x, bias):
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
-    y = torch.ops.w4a16.linear(x2, layer.w4a16_w, layer.w4a16_meta, layer.w4a16_group)
+    y = torch.ops.w4a16.linear(x2, layer.w4a16_w, layer.w4a16_meta, layer.w4a16_group,
+                               layer.w4a16_s, layer.w4a16_z)
     if bias is not None:
         y = y + bias
     return y.reshape(*x.shape[:-1], layer.w4a16_w.shape[0])
@@ -183,6 +210,10 @@ def _patch_method(cls, convert, drop, fmt):
         if p is None:
             return orig_pw(self, layer)
         _install(layer, p, drop)  # vLLM's own repacking (e.g. for Marlin-style kernels) is skipped
+        if getattr(self, "kernel", None) is not None:
+            # Detach vLLM's kernel object (one quant method per layer): its warm-up (e.g. vllm#63280's AITER
+            # W4A16 warm-up) walks layers by kernel and would read the checkpoint tensors freed above.
+            self.kernel = None
 
     def apply(self, layer, x, bias=None):
         if hasattr(layer, "w4a16_w"):
@@ -196,9 +227,12 @@ def _patch_method(cls, convert, drop, fmt):
 def _patch():
     from vllm.model_executor.layers.quantization import auto_awq, auto_gptq
 
-    _patch_method(auto_awq.AutoAWQLinearMethod,
-                  lambda l: awq_to_ours(l.qweight.data, l.scales.data, l.qzeros.data),
-                  ("qweight", "qzeros", "scales"), "AWQ")
+    awq_convert = lambda l: awq_to_ours(l.qweight.data, l.scales.data, l.qzeros.data)  # noqa: E731
+    _patch_method(auto_awq.AutoAWQLinearMethod, awq_convert, ("qweight", "qzeros", "scales"), "AWQ")
+    # AWQ via the MPLinearKernel framework (CPU/XPU today; ROCm gfx942 + AITER with vllm#63280).
+    # Same checkpoint tensors at load time, converted before vLLM repacks them.
+    if hasattr(auto_awq, "AutoAWQMarlinLinearMethod"):
+        _patch_method(auto_awq.AutoAWQMarlinLinearMethod, awq_convert, ("qweight", "qzeros", "scales"), "AWQ")
 
     def gptq_convert(l):
         return gptq_to_ours(l.qweight.data, l.scales.data)
