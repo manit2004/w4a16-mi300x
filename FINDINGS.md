@@ -176,3 +176,33 @@ Pitfalls found (each silently produced "plugin on" runs that were really stock v
 Environment notes for this SR-IOV MI300X: `enable_extensible_kv_cache=False` is required (its VMM probe hangs);
 the venv must be on local disk (`/workspace` MooseFS stalls installs) with only gfx942 device packages
 (`/workspace/vllm_env/run.sh`); bench script needs a `__main__` guard (vLLM spawns its engine).
+
+## 11. Plugin v2 + online serving benchmark (in progress), 2026-12-06
+
+Plugin v2 (`vllm/plugin`):
+- All M go through the opaque op `w4a16::linear`: GEMV / MFMA for small M, and a new dense path
+  (`hip/w4a16_dequant.hip`: unpack int4 -> fp16/bf16, then hipBLASLt GEMM) for prefill and M > 64.
+  Tuning per M bucket (1,2,3,4,8,16,32,64) now also tries MFMA for M <= 4 and dense for M <= 64.
+- vLLM's checkpoint tensors are freed after conversion: model memory 5.35 GiB vs 5.29 GiB stock
+  (was ~2x before). No dependency on vLLM's AWQ kernel any more.
+- GPTQ support (4-bit symmetric, desc_act=False; vLLM 0.34 itself rejects act-order checkpoints).
+  Stock vLLM runs GPTQ on ROCm with `TritonW4A16LinearKernel`. Layers that are not plain 4-bit
+  (asymmetric GPTQ, `dynamic` 8-bit overrides) stay on vLLM's path.
+- Eager check, Qwen2.5-7B AWQ and GPTQ: 112/112 linear layers on our kernels, checkpoint tensors gone,
+  same answer as stock.
+
+Serving (`vllm/serve_bench.sh`): `vllm serve` (fp16, torch.compile + cudagraphs) + `vllm bench serve`,
+random prompts 1024 in / 256 out, ignore_eos, 8 x concurrency prompts (min 32). Medians.
+
+Qwen2.5-7B-Instruct-AWQ:
+
+| concurrency | stock tok/s | plugin tok/s | speedup | TPOT stock -> plugin | TTFT stock -> plugin | ITL p99 stock -> plugin |
+|---|---|---|---|---|---|---|
+| 1  | 86   | **269**  | 3.1x  | 11.42 -> 3.48 ms | 60 -> 62 ms   | 11.9 -> 3.9 ms   |
+| 4  | 340  | **828**  | 2.4x  | 11.57 -> 4.66 ms | 51 -> 45 ms   | 13.4 -> 6.4 ms   |
+| 16 | 1207 | **2267** | 1.9x  | 11.92 -> 5.60 ms | 271 -> 298 ms | 14.7 -> 7.6 ms   |
+| 64 | 2510 | **3598** | 1.43x | 18.54 -> 14.77 ms | 599 -> 535 ms | 220 -> 103 ms   |
+
+Open: TTFT at concurrency 16 is ~10% worse (mixed prefill+decode batches in the dense path's weakest
+range); M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
+Pending: Qwen2.5-7B GPTQ, Llama-3.1-8B AWQ, Llama-3.1-70B AWQ (download blocked by /workspace quota).

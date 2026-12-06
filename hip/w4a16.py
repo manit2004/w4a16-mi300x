@@ -1,7 +1,12 @@
-"""ctypes wrapper for the HIP W4A16 GEMV (M = 1..4). Build first: ./build.sh
+"""ctypes wrapper for the HIP W4A16 kernels on MI300X (gfx942). Build first: ./build.sh
 
     p = prepare(w, scales, zeros)        # once, at model load
-    y = gemv(x, p)                       # x [M<=4, K] bf16 -> y [M, N] bf16
+    y = matmul(x, p, config=cfg)         # x [M, K] bf16/fp16 -> y [M, N], any M
+
+Three paths, chosen by the config (see tune()):
+    GEMV   (config has "R")      M <= 4
+    MFMA   (config has "TN")     M <= 64
+    dense  ({"dense": True})     any M: dequantize to fp16/bf16, then hipBLASLt GEMM (prefill, big batches)
 """
 import ctypes, os
 from dataclasses import dataclass
@@ -81,13 +86,16 @@ def configs(K, G):
 
 
 def tune(p, M, reps=20, dtype=torch.bfloat16):
-    """Pick the fastest config for (p, M): GEMV configs for M <= 4, MFMA configs above.
+    """Pick the fastest config for (p, M): GEMV + MFMA configs for M <= 4, MFMA + dense for M <= 64,
+    dense above (not timed).
     HIP-graph timing over cache-busting weight copies. Returns (config, microseconds)."""
     n_copies = max(2, -(-int(1.0e9) // p.w.numel()))
     ps = [p] + [Prepared(p.w.clone(), p.meta.clone(), p.N, p.K, p.G) for _ in range(n_copies - 1)]
     x = torch.randn(M, p.K, device=p.w.device, dtype=dtype)
     y = torch.empty(M, p.N, device=p.w.device, dtype=dtype)
-    cands = configs(p.K, p.G) if M <= 4 else mfma_configs(p.N, p.K, p.G)
+    if M > 64:
+        return dict(DENSE), float("nan")  # only the dense path handles M > 64
+    cands = (configs(p.K, p.G) if M <= 4 else []) + mfma_configs(p.N, p.K, p.G) + ([dict(DENSE)] if M > 4 else [])
     best = None
     for cfg in cands:
         for q in ps[:2]:
@@ -137,8 +145,43 @@ def mfma(x, p, y=None, config=None):
     return y
 
 
+# ---------------------------------------------------------------- dense path, any M
+_LIB.w4a16_dequant.restype = ctypes.c_int
+_LIB.w4a16_dequant.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+DENSE = {"dense": True}
+
+
+def dequant(p, dtype=torch.float16, out=None):
+    """Dense [N, K] weight (fp16 or bf16) from the packed layout."""
+    if out is None:
+        out = torch.empty((p.N, p.K), dtype=dtype, device=p.w.device)
+    err = _LIB.w4a16_dequant(p.w.data_ptr(), p.meta.data_ptr(), out.data_ptr(), p.N, p.K, p.G,
+                             int(out.dtype == torch.float16), torch.cuda.current_stream().cuda_stream)
+    if err:
+        raise RuntimeError(f"w4a16_dequant failed: hip error {err}")
+    return out
+
+
+def dense(x, p, y=None):
+    """Dequantize into a temporary, then a dense GEMM. For large M (prefill)."""
+    wd = dequant(p, x.dtype)
+    if y is None:
+        return x @ wd.t()
+    return torch.matmul(x, wd.t(), out=y)
+
+
 def matmul(x, p, y=None, config=None):
-    """y = x @ dequant(W)^T for M <= 64: GEMV kernel for M <= 4, MFMA kernel above."""
-    if x.shape[0] <= 4:
+    """y = x @ dequant(W)^T, any M. The config picks the path; without one: GEMV for M <= 4,
+    MFMA for M <= 64, dense above."""
+    M = x.shape[0]
+    if config is not None and config.get("dense"):
+        return dense(x, p, y=y)
+    if config is not None and "TN" in config:
+        return mfma(x, p, y=y, config=config)
+    if config is not None and "R" in config:
         return gemv(x, p, y=y, config=config)
-    return mfma(x, p, y=y, config=config)
+    if M <= 4:
+        return gemv(x, p, y=y)
+    if M <= 64:
+        return mfma(x, p, y=y)
+    return dense(x, p, y=y)

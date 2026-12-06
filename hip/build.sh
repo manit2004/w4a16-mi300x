@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 TMP=$(mktemp -d)
-hipcc --offload-arch=gfx942 -O3 -std=c++17 -fPIC -shared w4a16_gemv.hip w4a16_mfma.hip -o "$TMP/libw4a16.so"
+hipcc --offload-arch=gfx942 -O3 -std=c++17 -fPIC -shared w4a16_gemv.hip w4a16_mfma.hip w4a16_dequant.hip -o "$TMP/libw4a16.so"
 cp "$TMP/libw4a16.so" libw4a16.so.new && mv libw4a16.so.new libw4a16.so
 rm -rf "$TMP"
 echo built libw4a16.so
