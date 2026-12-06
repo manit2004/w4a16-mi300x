@@ -216,6 +216,20 @@ With the plugin GPTQ and AWQ run at the same speed (same kernels); stock vLLM's 
 than its AWQ path. Regression: ITL p99 at concurrency 64 (77 -> 127 ms): decode steps that share a batch
 with a new prompt go through the dense path (full-weight dequant + GEMM) and stall longer than stock.
 
+Llama-3.1-8B-Instruct-AWQ:
+
+| concurrency | stock tok/s | plugin tok/s | speedup | TPOT stock -> plugin | TTFT stock -> plugin | ITL p99 stock -> plugin |
+|---|---|---|---|---|---|---|
+| 1  | 80   | **278**  | 3.5x  | 12.24 -> 3.37 ms  | 65 -> 60 ms   | 12.7 -> 3.7 ms   |
+| 4  | 315  | **801**  | 2.5x  | 12.55 -> 4.84 ms  | 53 -> 41 ms   | 13.1 -> 5.5 ms   |
+| 16 | 1069 | **2090** | 2.0x  | 13.53 -> 6.10 ms  | 322 -> 341 ms | 17.9 -> 8.2 ms   |
+| 64 | 2865 | 3065     | 1.07x | 20.07 -> 19.18 ms | 524 -> 570 ms | 150.5 -> 190.7 ms |
+
+Summary across models: 3-6x at concurrency 1, 2-4x at 4-16; at concurrency 64 the gain shrinks
+(1.07-1.87x) and tail latency can get worse. Likely cause: mixed decode + new-prompt batches of
+65-255 tokens go through the dense path (full fp16 dequant of every weight, every such step), where
+stock vLLM uses a fused int4 kernel. Next kernel work: a fused int4 GEMM for medium M (65-255).
+
 Open: TTFT at concurrency 16 is ~10% worse (mixed prefill+decode batches in the dense path's weakest
 range) for AWQ; ITL p99 at concurrency 64 for GPTQ; M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
-Pending: Llama-3.1-8B AWQ, Llama-3.1-70B AWQ (download blocked by /workspace quota).
+Pending: Llama-3.1-70B AWQ (running).
