@@ -148,9 +148,10 @@ greedy, 256 output tokens; decode ms/token with prefill subtracted.
 | batch | stock vLLM (Triton AWQ) | vLLM + w4a16 plugin | speedup |
 |---|---|---|---|
 | 1 | 88.7 tok/s (11.28 ms) | **317.3 tok/s (3.15 ms)** | **3.6x** |
-| 4 | 345.0 tok/s total (11.60 ms) | pending | |
+| 4 | 345.0 tok/s total (11.60 ms) | **847.4 tok/s total (4.72 ms)** | **2.5x** |
+| 8 | 689.1 tok/s total (11.61 ms) | **1827.2 tok/s total (4.38 ms)** | **2.65x** |
 
-Output: identical to stock vLLM for the first 124 tokens, then a near-tie greedy flip; text stays coherent
+Output (batch 1): identical to stock vLLM for the first 124 tokens (176 at batch 4, 246 at batch 8), then a near-tie greedy flip; text stays coherent
 (our kernel stores scales as bf16: 1.9e-3 relative difference per layer vs vLLM's kernel; WikiText-2
 perplexity parity was shown in section 6).
 
@@ -158,6 +159,10 @@ The plugin is a `vllm.general_plugins` entry point (`pip install -e vllm/plugin`
 `W4A16_HIP_PLUGIN=1`). It patches `AutoAWQLinearMethod`: converts each layer's AWQ tensors to our layout at load
 time, autotunes per (shape, M bucket) into `vllm/tune_cache.json`, and routes M <= 16 to our kernels; larger M
 (prefill, big batches) uses vLLM's AWQ path. The AWQ tensors are kept for that fallback (extra ~weight-size memory).
+
+Batch 8 (MFMA kernel) is faster per step than batch 4 (GEMV kernel at M=4): the M=4 bucket should also try the
+MFMA kernel when tuning (`tune()` only tries GEMV configs for M <= 4). Stock vLLM's step time is flat at
+~11.6 ms from batch 1 to 8: its Triton AWQ kernel, not memory traffic, sets the decode speed.
 
 Pitfalls found (each silently produced "plugin on" runs that were really stock vLLM):
 1. vLLM's torch.compile / AOT cache key covers vLLM env vars and config, not plugins: a plugin run loaded the
