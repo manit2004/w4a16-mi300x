@@ -203,6 +203,19 @@ Qwen2.5-7B-Instruct-AWQ:
 | 16 | 1207 | **2267** | 1.9x  | 11.92 -> 5.60 ms | 271 -> 298 ms | 14.7 -> 7.6 ms   |
 | 64 | 2510 | **3598** | 1.43x | 18.54 -> 14.77 ms | 599 -> 535 ms | 220 -> 103 ms   |
 
+Qwen2.5-7B-Instruct-GPTQ-Int4 (stock: vLLM `TritonW4A16LinearKernel`):
+
+| concurrency | stock tok/s | plugin tok/s | speedup | TPOT stock -> plugin | TTFT stock -> plugin | ITL p99 stock -> plugin |
+|---|---|---|---|---|---|---|
+| 1  | 46   | **278**  | 6.0x  | 21.59 -> 3.36 ms  | 78 -> 60 ms    | 23.1 -> 3.7 ms  |
+| 4  | 182  | **802**  | 4.4x  | 21.70 -> 4.48 ms  | 74 -> 43 ms    | 23.2 -> 6.2 ms  |
+| 16 | 601  | **2315** | 3.9x  | 24.70 -> 5.47 ms  | 507 -> 296 ms  | 26.4 -> 7.3 ms  |
+| 64 | 1948 | **3635** | 1.87x | 27.56 -> 14.61 ms | 1313 -> 564 ms | 77.0 -> 126.9 ms |
+
+With the plugin GPTQ and AWQ run at the same speed (same kernels); stock vLLM's GPTQ path is ~2x slower
+than its AWQ path. Regression: ITL p99 at concurrency 64 (77 -> 127 ms): decode steps that share a batch
+with a new prompt go through the dense path (full-weight dequant + GEMM) and stall longer than stock.
+
 Open: TTFT at concurrency 16 is ~10% worse (mixed prefill+decode batches in the dense path's weakest
-range); M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
-Pending: Qwen2.5-7B GPTQ, Llama-3.1-8B AWQ, Llama-3.1-70B AWQ (download blocked by /workspace quota).
+range) for AWQ; ITL p99 at concurrency 64 for GPTQ; M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
+Pending: Llama-3.1-8B AWQ, Llama-3.1-70B AWQ (download blocked by /workspace quota).
