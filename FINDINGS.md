@@ -139,3 +139,35 @@ Next levers: activations pre-converted to the fp16 pair layout (plus per-chunk s
 producing op (RMSNorm or SiLU*mul), which removes the per-thread x conversion and its registers;
 fusing or overlapping the small per-token kernels in the engine (small layers are latency-bound,
 and 8 MB reads only reach 2.6 TB/s even with no math).
+
+## 10. vLLM integration (`vllm/plugin`, `vllm/bench_vllm.py`), 2026-12-06
+
+vLLM 0.34.0 (ROCm 10 wheels, torch 2.13), Qwen2.5-7B-Instruct-AWQ, fp16, torch.compile + FULL cudagraphs,
+greedy, 256 output tokens; decode ms/token with prefill subtracted.
+
+| batch | stock vLLM (Triton AWQ) | vLLM + w4a16 plugin | speedup |
+|---|---|---|---|
+| 1 | 88.7 tok/s (11.28 ms) | **317.3 tok/s (3.15 ms)** | **3.6x** |
+| 4 | 345.0 tok/s total (11.60 ms) | pending | |
+
+Output: identical to stock vLLM for the first 124 tokens, then a near-tie greedy flip; text stays coherent
+(our kernel stores scales as bf16: 1.9e-3 relative difference per layer vs vLLM's kernel; WikiText-2
+perplexity parity was shown in section 6).
+
+The plugin is a `vllm.general_plugins` entry point (`pip install -e vllm/plugin`, enable with
+`W4A16_HIP_PLUGIN=1`). It patches `AutoAWQLinearMethod`: converts each layer's AWQ tensors to our layout at load
+time, autotunes per (shape, M bucket) into `vllm/tune_cache.json`, and routes M <= 16 to our kernels; larger M
+(prefill, big batches) uses vLLM's AWQ path. The AWQ tensors are kept for that fallback (extra ~weight-size memory).
+
+Pitfalls found (each silently produced "plugin on" runs that were really stock vLLM):
+1. vLLM's torch.compile / AOT cache key covers vLLM env vars and config, not plugins: a plugin run loaded the
+   graph compiled by the stock run. The plugin now adds a tag (plugin source hash, MAX_M, kernel .so build) to
+   the cache hash.
+2. vLLM compiles one graph for all batch sizes (symbolic M), so a Python `if M <= 16` in `apply()` is decided
+   at trace time and the fallback was baked in for every M. The M dispatch now lives inside an opaque custom op
+   (`torch.ops.w4a16.awq_linear`). Check: the compiled `computation_graph.py` calls `w4a16.awq_linear` in all
+   112 linear layers and contains no Triton AWQ kernel.
+
+Environment notes for this SR-IOV MI300X: `enable_extensible_kv_cache=False` is required (its VMM probe hangs);
+the venv must be on local disk (`/workspace` MooseFS stalls installs) with only gfx942 device packages
+(`/workspace/vllm_env/run.sh`); bench script needs a `__main__` guard (vLLM spawns its engine).

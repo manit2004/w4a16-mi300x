@@ -76,6 +76,26 @@ def _(x, w, meta, group_size):
     return x.new_empty((x.shape[0], w.shape[0]))
 
 
+# The batch-size dispatch must happen at run time, inside an opaque op: vLLM compiles ONE graph for all
+# batch sizes (symbolic M), so a Python `if M <= MAX_M` in apply() is decided once at trace time and the
+# fallback branch gets baked in for every M.
+@torch.library.custom_op("w4a16::awq_linear", mutates_args=())
+def w4a16_awq_linear(x: torch.Tensor, w: torch.Tensor, meta: torch.Tensor, group_size: int,
+                     qweight: torch.Tensor, scales: torch.Tensor, qzeros: torch.Tensor) -> torch.Tensor:
+    M = x.shape[0]
+    if M <= MAX_M:
+        return w4a16_matmul(x, w, meta, group_size)
+    from vllm import _custom_ops as ops  # vLLM's own AWQ path (same heuristic as AutoAWQLinearMethod)
+    if M >= 256:
+        return torch.matmul(x, ops.awq_dequantize(qweight, scales, qzeros, 0, 0, 0))
+    return ops.awq_gemm(x, qweight, scales, qzeros, 8)
+
+
+@w4a16_awq_linear.register_fake
+def _(x, w, meta, group_size, qweight, scales, qzeros):
+    return x.new_empty((x.shape[0], w.shape[0]))
+
+
 # ------------------------------------------------------------------ AWQ conversion + tuning
 def awq_to_ours(qweight, scales, qzeros):
     """AWQ GEMM-format tensors -> (w [N, K/2] uint8, scales [N, K/G], zeros [N, K/G] uint8)."""
@@ -120,7 +140,9 @@ def _cache_tag():
     """Identifies the patched code: plugin settings + the kernel library build."""
     so = os.environ.get("W4A16_LIB") or os.path.join(_HIP_DIR, "libw4a16.so")
     st = os.stat(so) if os.path.exists(so) else None
-    return f"w4a16_vllm:max_m={MAX_M}:lib={st.st_size if st else 0}-{int(st.st_mtime) if st else 0}"
+    import hashlib
+    src = hashlib.sha256(open(__file__, "rb").read()).hexdigest()[:16]  # this file is traced into the graph
+    return f"w4a16_vllm:max_m={MAX_M}:src={src}:lib={st.st_size if st else 0}-{int(st.st_mtime) if st else 0}"
 
 
 def _tag_compile_cache():
@@ -163,13 +185,13 @@ def _patch():
             layer.w4a16_group = p.G
 
     def apply(self, layer, x, bias=None):
-        if hasattr(layer, "w4a16_w") and x.dtype in (torch.float16, torch.bfloat16):
-            x2 = x.reshape(-1, x.shape[-1])
-            if x2.shape[0] <= MAX_M:
-                y = torch.ops.w4a16.matmul(x2.contiguous(), layer.w4a16_w, layer.w4a16_meta, layer.w4a16_group)
-                if bias is not None:
-                    y = y + bias
-                return y.reshape(*x.shape[:-1], layer.w4a16_w.shape[0])
+        if hasattr(layer, "w4a16_w") and x.dtype == torch.float16:  # vLLM's AWQ fallback kernels are fp16-only
+            x2 = x.reshape(-1, x.shape[-1]).contiguous()
+            y = torch.ops.w4a16.awq_linear(x2, layer.w4a16_w, layer.w4a16_meta, layer.w4a16_group,
+                                           layer.qweight, layer.scales, layer.qzeros)
+            if bias is not None:
+                y = y + bias
+            return y.reshape(*x.shape[:-1], layer.w4a16_w.shape[0])
         return orig_apply(self, layer, x, bias)
 
     cls.process_weights_after_loading = process_weights_after_loading
