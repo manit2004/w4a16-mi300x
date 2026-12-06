@@ -10,12 +10,13 @@ with a MODE switch, using AITER's own tuned config and grid, so we can see where
 
 All modes run the same split-K reduce as AITER (or a cheap one for modes 1/2).
 """
-import argparse, math
+import argparse, math, os, sys
 
 import torch
 import triton
 import triton.language as tl
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hip"))
 from common import SHAPES, load_aiter, make_case, w_ref, n_copies_for, time_graph, measure_bw
 
 

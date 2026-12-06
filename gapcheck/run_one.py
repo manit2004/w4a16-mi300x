@@ -7,8 +7,8 @@ import argparse
 import torch
 
 import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hip"))
 from common import SHAPES, load_aiter, make_case, n_copies_for
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hip"))
 from w4a16 import gemv as hip_gemv
 
 p = argparse.ArgumentParser()

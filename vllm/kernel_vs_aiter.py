@@ -8,7 +8,7 @@ import argparse, json, os, sys
 
 import torch
 
-sys.path.insert(0, "/workspace/w4a16_gapcheck/hip")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hip"))
 import w4a16 as k  # noqa: E402
 from aiter.ops.triton.gemm.basic.gemm_a16w4 import gemm_a16w4  # noqa: E402
 

@@ -8,7 +8,6 @@ import ctypes, os, subprocess, sys, tempfile
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, ".."))
 from common import time_graph, measure_bw  # noqa: E402
 
 so = os.path.join(HERE, "libreadbw.so")

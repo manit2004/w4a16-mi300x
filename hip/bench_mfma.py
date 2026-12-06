@@ -6,7 +6,6 @@ import argparse, json, os, sys
 
 import torch
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import SHAPES, load_aiter, make_case, w_ref, n_copies_for, time_graph, measure_bw  # noqa: E402
 from w4a16 import mfma, prepare, mfma_configs  # noqa: E402
 

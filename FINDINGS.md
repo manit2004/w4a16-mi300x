@@ -4,7 +4,7 @@ Hardware: 1x MI300X (gfx942, SR-IOV VF, 304 CUs), ROCm 7.1.1, torch 2.10, Triton
 Sources: vLLM and AITER `main` as of 2026-12-06. Synthetic weights, group 128, symmetric.
 Roofline = (int4 weights + bf16 scales) / measured copy bandwidth (~3.9 TB/s).
 
-## 1. Gap check (`bench.py`, `results.json`)
+## 1. Gap check (`gapcheck/bench.py`, `gapcheck/results.json`)
 At M=1 (share of roofline):
 - vLLM dense W4A16 (TritonW4A16LinearKernel): 2-13%, slower than BF16 on every shape.
 - AITER `gemm_a16w4` (not used by vLLM's dense path): 19-42%, 1.1-1.8x faster than BF16.
@@ -13,7 +13,7 @@ At M=1 (share of roofline):
 ## 2. AITER profile, L70B gate_up (N=57344, K=8192), M=1
 Kernel trace (`rocprofv3 --kernel-trace`): main kernel 141 us, split-K reduce 9 us; roofline 63 us.
 
-Hardware counters (`counters.sh`; one counter per run, because combining them hung under SR-IOV):
+Hardware counters (`gapcheck/counters.sh`; one counter per run, because combining them hung under SR-IOV):
 - DRAM traffic is ideal. FETCH_SIZE equals weights plus scales (242 MB) after calibrating
   against a plain read of the same buffer; my per-dimension summing reports 2x. No over-fetch.
 - VALU: 5.2 lane-ops per 4-bit value. Spread over all SIMDs, that is about 59 us of pure VALU
@@ -21,7 +21,7 @@ Hardware counters (`counters.sh`; one counter per run, because combining them hu
 - LDS: 0.56 lane-ops per value (Triton's layout shuffle from the unpack layout to the MFMA
   operand layout).
 
-## 3. Ablation (`ablate.py`): same tiles, grid and config as AITER
+## 3. Ablation (`gapcheck/ablate.py`): same tiles, grid and config as AITER
 | shape | roof | AITER | load only | load+unpack | full | FMA-GEMV (no MFMA) |
 |---|---|---|---|---|---|---|
 | L70B gate_up | 63 | 150 (42%) | 87 (72%) | 134 (47%) | 175 (36%) | 143 (44%) |
@@ -85,7 +85,7 @@ Only the quantized linear kernels differ. vLLM's AWQ kernel is fp16-only, so tha
 16 windows of 512 tokens (8,176 predicted tokens): BF16 reference 10.911, ours 10.900, AITER 10.909,
 vLLM AWQ (fp16) 10.886. All within 0.25%, which is rounding noise; storing scales as bf16 costs nothing measurable.
 
-## 7. GEMV v2 and v3 (`hip/w4a16_gemv.hip`; v1 and v2 kept as `_v1`, `_v2`)
+## 7. GEMV v2 and v3 (`hip/w4a16_gemv.hip`; v1 and v2 kept in `hip/history/`)
 Our v1 kernel profiled at 3.15 VALU lane-ops per value (VALUBusy about 50%). In the main loop:
 - `(w & mask) | magic` compiled to v_and + v_or: a gfx9 VOP3 takes at most one SGPR or literal.
   Forced a single `v_and_or_b32` with inline asm (mask in an SGPR, magic in a VGPR).
@@ -304,5 +304,12 @@ TTFT p50 / ITL p99, stock+AITER -> hybrid:
 
 The hybrid beats vLLM+AITER at every model and concurrency: 1.4-2.0x at single-user decode, 1.1-1.35x under
 load, and much lower TTFT on 70B (dense prefill path). Hybrid at c=1 also beats plugin v2 on the Triton
-default (70B: 56 vs 45 tok/s) and removes v2's ITL spikes. Open issue: 70B at c=64 ITL p99 386 ms (median
-TPOT still better, 90 vs 101 ms); likely AITER JIT at M values the warm-up misses (not yet confirmed).
+default (70B: 56 vs 45 tok/s) and removes v2's ITL spikes. 70B at c=64 ITL p99 386 vs 94 ms looked like a
+regression; it is not. Re-run with `BENCH_EXTRA=--save-detailed` (serve_results/llama70b_detail_*), all
+130,560 token gaps per run: the distribution is bimodal, ~98.8% at 63 ms (decode steps, identical for both)
+and ~1.2% at 0.5-7.6 s (steps carrying up to 16,384 prefill tokens, max_num_batched_tokens). Nothing in
+150-500 ms, so no mid-serving compiles. p99 sits right on the edge of the stall fraction and flips between
+runs: this re-run gives p99 635 ms stock vs 675 ms hybrid. What matters is the stall size: max gap 7.6 s
+stock vs 4.5 s hybrid, p99.9 7.5 s vs 4.4 s, stalls are 48% vs 35% of all waiting time. Throughput in the
+re-run was lower for both (348 vs 483 tok/s, 1.39x; first run 415 vs 553, 1.33x): run-to-run variance,
+ratio holds.

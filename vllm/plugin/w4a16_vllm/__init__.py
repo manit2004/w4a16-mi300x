@@ -24,8 +24,9 @@ import torch
 log = logging.getLogger("w4a16_vllm")
 # Tuned batch sizes; a call with M tokens uses the config of the smallest bucket >= M (the last above it).
 M_BUCKETS = (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
-_HIP_DIR = os.environ.get("W4A16_HIP_DIR", "/workspace/w4a16_gapcheck/hip")
-_CACHE_PATH = os.environ.get("W4A16_TUNE_CACHE", "/workspace/w4a16_gapcheck/vllm/tune_cache.json")
+_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))  # editable install
+_HIP_DIR = os.environ.get("W4A16_HIP_DIR", os.path.join(_REPO, "hip"))
+_CACHE_PATH = os.environ.get("W4A16_TUNE_CACHE", os.path.join(_REPO, "vllm", "tune_cache.json"))
 _CACHE_VERSION = 3  # bump when the candidate set changes (v3: AITER gemm_a16w4 + buckets up to 16384)
 _lock = threading.Lock()
 _k = None          # the w4a16 module (lazy import)

@@ -1,7 +1,6 @@
 """Correctness of gemv (M<=4) and mfma (M<=64) for bf16 and fp16 activations, sym and asym."""
 import os, sys
 import torch
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common import make_case  # noqa: E402
 from w4a16 import prepare, matmul, configs, mfma_configs, tune  # noqa: E402
 G = 128

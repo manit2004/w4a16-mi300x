@@ -9,7 +9,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 COUNTERS="FETCH_SIZE WRITE_SIZE TCC_HIT_sum TCC_MISS_sum SQ_WAVES SQ_INSTS_VALU SQ_INSTS_VMEM_RD SQ_INSTS_MFMA SQ_INSTS_SALU SQ_INSTS_LDS SQ_WAVE_CYCLES SQ_LEVEL_WAVES SQ_ACCUM_PREV_HIRES SQ_BUSY_CYCLES SQ_WAIT_INST_ANY SQ_ACTIVE_INST_VALU GRBM_GUI_ACTIVE VALUBusy MemUnitStalled VALUUtilization"
 for C in $COUNTERS; do
   timeout 120 rocprofv3 --pmc $C -f csv -d "$OUT/$C" -o run -- \
-    /opt/venv/bin/python run_one.py --shape "$SHAPE" --M "$M" --iters 10 $EXTRA >/dev/null 2>&1 || echo "counter $C failed"
+    ${PYTHON:-python} "$(dirname "$0")/run_one.py" --shape "$SHAPE" --M "$M" --iters 10 $EXTRA >/dev/null 2>&1 || echo "counter $C failed"
 done
 /opt/venv/bin/python - "$OUT" "$KSUB" <<'EOF'
 import csv, glob, sys, collections

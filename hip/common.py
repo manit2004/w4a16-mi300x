@@ -6,7 +6,7 @@ import torch
 
 DEV = "cuda"
 DT = torch.bfloat16
-AITER_SRC = os.environ.get("AITER_SRC", "/tmp/claude-0/s/110329902189/scratchpad/src/aiter")
+AITER_SRC = os.environ.get("AITER_SRC")  # aiter source checkout; unset = use the installed aiter package
 
 SHAPES = {  # name: (N, K)
     "L8B qkv": (6144, 4096), "L8B o": (4096, 4096),
@@ -17,7 +17,12 @@ SHAPES = {  # name: (N, K)
 
 
 def load_aiter():
-    """Returns (gemm_a16w4, get_config_fn)."""
+    """Returns (gemm_a16w4, get_config_fn). With AITER_SRC set, loads the Triton kernel straight from the
+    source tree (no need to build aiter's C++ modules)."""
+    if not AITER_SRC:
+        import aiter.ops.triton.gemm.basic.gemm_a16w4 as mod
+        return mod.gemm_a16w4, mod._get_config
+
     def stub(name, path):
         m = types.ModuleType(name); m.__path__ = [path]; sys.modules[name] = m
     A = AITER_SRC + "/aiter"

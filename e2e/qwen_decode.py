@@ -17,7 +17,6 @@ import torch
 import torch.nn.functional as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "hip"))
 sys.path.insert(0, os.path.join(HERE, "pylib"))
 from common import load_aiter, AITER_SRC  # noqa: E402
@@ -61,7 +60,7 @@ _HIP_TUNED = {}  # (N, K) -> best M=1 config, tuned once per shape
 
 
 def load_vllm_awq():
-    src_path = os.environ.get("VLLM_SRC", "/tmp/claude-0/s/110329902189/scratchpad/src/vllm")
+    src_path = os.environ.get("VLLM_SRC", "vllm")  # path to a vLLM source checkout
     src = open(src_path + "/vllm/model_executor/layers/quantization/awq_triton.py").read()
     src = src.replace("from vllm.triton_utils import tl, triton", "import triton\nimport triton.language as tl")
     os.makedirs(os.path.join(HERE, "_extracted"), exist_ok=True)

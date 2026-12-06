@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Online serving benchmark: vllm serve + vllm bench serve (random prompts), stock vs plugin.
 #   ./serve_bench.sh MODEL_DIR TAG PLUGIN(0|1) "1 4 16 64" [extra vllm serve args...]
+# Env: IN_LEN, OUT_LEN, PORT, BENCH_EXTRA (extra bench args, e.g. --save-detailed).
 # Results: serve_results/TAG_p{PLUGIN}_c{C}.json, server log serve_results/TAG_p{PLUGIN}_server.log
 set -u
 MODEL=$1; TAG=$2; PLUGIN=$3; CONCS=$4; shift 4
 HERE=$(cd "$(dirname "$0")" && pwd); OUT=$HERE/serve_results; mkdir -p "$OUT"
-RUN=/workspace/vllm_env/run.sh
+RUN=${VLLM_RUN:-/workspace/vllm_env/run.sh}  # wrapper that sets the venv/env; any "python"-like launcher works
 IN=${IN_LEN:-1024}; OUTLEN=${OUT_LEN:-256}; PORT=${PORT:-8011}
 export W4A16_HIP_PLUGIN=$PLUGIN
 LOG=$OUT/${TAG}_p${PLUGIN}_server.log
@@ -25,7 +26,7 @@ for C in $CONCS; do
   $RUN -m vllm.entrypoints.cli.main bench serve --backend vllm --model "$MODEL" --port $PORT \
     --dataset-name random --random-input-len $IN --random-output-len $OUTLEN --ignore-eos \
     --num-prompts $N --max-concurrency $C --num-warmups $C --seed 0 \
-    --percentile-metrics ttft,tpot,itl --metric-percentiles 50,99 \
+    --percentile-metrics ttft,tpot,itl --metric-percentiles 50,99 ${BENCH_EXTRA:-} \
     --save-result --result-dir "$OUT" --result-filename "${TAG}_p${PLUGIN}_c${C}.json" > "$OUT/${TAG}_p${PLUGIN}_c${C}.log" 2>&1
   python3 -c "
 import json; r=json.load(open('$OUT/${TAG}_p${PLUGIN}_c${C}.json'))
