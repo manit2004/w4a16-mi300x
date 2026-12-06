@@ -230,6 +230,22 @@ Summary across models: 3-6x at concurrency 1, 2-4x at 4-16; at concurrency 64 th
 65-255 tokens go through the dense path (full fp16 dequant of every weight, every such step), where
 stock vLLM uses a fused int4 kernel. Next kernel work: a fused int4 GEMM for medium M (65-255).
 
+Llama-3.1-70B-Instruct-AWQ (37 GiB of weights on one MI300X; read floor ~7.5 ms/token):
+
+| concurrency | stock tok/s | plugin tok/s | speedup | TPOT stock -> plugin | TTFT stock -> plugin | ITL p99 stock -> plugin |
+|---|---|---|---|---|---|---|
+| 1  | 10  | **45**  | 4.5x | 100.06 -> 17.82 ms | 347 -> 360 ms   | 411 -> 161 ms |
+| 4  | 42  | **148** | 3.5x | 92.51 -> 26.58 ms  | 300 -> 127 ms   | 110 -> 29 ms  |
+| 16 | 143 | **330** | 2.3x | 100.82 -> 36.41 ms | 3100 -> 3725 ms | 421 -> 51 ms  |
+| 64 | 405 | **486** | 1.2x | 128.75 -> 103.07 ms | 7830 -> 6122 ms | 354 -> 382 ms |
+
+Stock vLLM's AWQ kernel runs 70B decode at ~100 ms/token, ~13x the weight-read time; ours at 17.8 ms
+(~42% of the read floor). Same pattern as the 8B models at high concurrency, larger: TTFT +20% at
+concurrency 16 and only 1.2x at 64, because every mixed prefill+decode batch (M > 64) dequantizes all
+70B weights to fp16 (~140 GB of traffic per such step). A fused int4 GEMM for M 65-255 (or routing that
+range to AITER) is the top fix.
+
 Open: TTFT at concurrency 16 is ~10% worse (mixed prefill+decode batches in the dense path's weakest
 range) for AWQ; ITL p99 at concurrency 64 for GPTQ; M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
-Pending: Llama-3.1-70B AWQ (running).
+Next: compare against AITER gemm_a16w4 inside vLLM (open PR vllm-project/vllm#63280 adds it as the
+gfx942 W4A16 kernel), then fix the medium-M path.
