@@ -247,5 +247,42 @@ range to AITER) is the top fix.
 
 Open: TTFT at concurrency 16 is ~10% worse (mixed prefill+decode batches in the dense path's weakest
 range) for AWQ; ITL p99 at concurrency 64 for GPTQ; M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
-Next: compare against AITER gemm_a16w4 inside vLLM (open PR vllm-project/vllm#63280 adds it as the
-gfx942 W4A16 kernel), then fix the medium-M path.
+
+## 12. Against AITER gemm_a16w4 (vllm-project/vllm#63280), hybrid plugin (in progress), 2026-12-06
+
+Open PR vllm-project/vllm#63280 adds `AiterW4A16LinearKernel` (AITER's Triton `gemm_a16w4`) as the W4A16
+kernel for GPTQ/AWQ/compressed-tensors on gfx942 when `VLLM_ROCM_USE_AITER=1`; it also routes AWQ through
+`AutoAWQMarlinLinearMethod`. Once merged, AITER is the baseline on MI300X. Applied to our vLLM 0.34 install
+for testing (code files only; one list hunk added by hand: AITER ahead of Triton in the ROCm kernel order).
+
+Per layer (`vllm/kernel_vs_aiter.py`, AITER 0.1.28, fp16, same packed tensors; our output within 1.8e-3 of
+AITER's). Speedup of ours over AITER (> 1: ours faster; M <= 4 GEMV, <= 64 MFMA, else dense):
+
+| layer | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 1024 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| qwen7b qkv       | 2.06 | 1.80 | 1.38 | 1.36 | 1.09 | 0.82 | 0.66 | 0.46 | 0.63 | 1.00 |
+| qwen7b o         | 2.67 | 2.21 | 1.67 | 1.68 | 1.22 | 0.75 | 0.65 | 0.45 | 0.59 | 0.98 |
+| qwen7b gate_up   | 1.81 | 1.30 | 0.97 | 0.98 | 0.86 | 0.66 | 0.60 | 0.59 | 0.66 | 0.97 |
+| qwen7b down      | 1.82 | 1.72 | 1.49 | 1.30 | 1.00 | 0.81 | 0.56 | 0.76 | 1.00 | 1.47 |
+| llama8b qkv      | 1.97 | 1.66 | 1.09 | 1.26 | 1.18 | 0.81 | 0.68 | 0.58 | 0.79 | 1.25 |
+| llama8b gate_up  | 1.85 | 1.52 | 1.10 | 1.44 | 1.20 | 0.79 | 0.67 | 0.72 | 1.09 | 1.26 |
+| llama8b down     | 2.10 | 1.74 | 1.39 | 1.18 | 1.02 | 0.76 | 0.57 | 0.83 | 1.06 | 1.26 |
+| llama70b qkv     | 2.15 | 1.97 | 1.08 | 1.04 | 0.90 | 0.77 | 0.89 | 0.86 | 1.24 | 1.76 |
+| llama70b o       | 2.51 | 1.99 | 1.59 | 1.47 | 1.28 | 0.86 | 0.81 | 0.79 | 1.19 | 1.63 |
+| llama70b gate_up | 2.13 | 1.71 | 1.42 | 1.35 | 1.28 | 1.14 | 0.96 | 0.84 | 1.19 | 1.49 |
+| llama70b down    | 3.18 | 1.99 | 1.61 | 1.64 | 1.43 | 0.81 | 0.71 | 0.68 | 1.11 | 1.37 |
+
+Ours wins 1.3-3.2x at M = 1-2 (every layer) and mostly 1.1-1.6x at 4-16; AITER wins at 32-128 (our MFMA
+kernel's weak range, and the dense path's dequant, ~4x slower than it should be); our dense path beats
+AITER 1.1-1.8x at 256-1024 (AITER is weak on large M with long K).
+
+Hybrid (plugin v3): AITER is one more tuning candidate (`hip/w4a16.py`: optional `AITER` path, `Prepared`
+keeps scales/zeros in the activation dtype, ~2% of the weight size); buckets now 1..16384; the plugin
+pre-compiles every AITER variant it picked and detaches vLLM's kernel object on layers it converts (else
+#63280's warm-up reads the freed checkpoint tensors: first hybrid server crashed on that). Qwen qkv check:
+picks GEMV at M=1, MFMA at 4-16, AITER at 32-128, dense at 1024.
+
+Serving, `VLLM_ROCM_USE_AITER=1` + #63280 (stock = AITER everywhere), same setup as section 11.
+Qwen2.5-7B-Instruct-AWQ stock+AITER: 197 / 741 / 2109 / 3959 tok/s at concurrency 1 / 4 / 16 / 64
+(TPOT 4.86 / 5.26 / 6.11 / 14.01 ms) vs 86 / 340 / 1207 / 2510 for the Triton default: AITER roughly
+doubles stock vLLM, so it, not Triton, is the baseline to beat. Hybrid-plugin runs pending.

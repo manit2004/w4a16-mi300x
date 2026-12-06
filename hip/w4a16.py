@@ -3,10 +3,12 @@
     p = prepare(w, scales, zeros)        # once, at model load
     y = matmul(x, p, config=cfg)         # x [M, K] bf16/fp16 -> y [M, N], any M
 
-Three paths, chosen by the config (see tune()):
+Paths, chosen by the config (see tune()):
     GEMV   (config has "R")      M <= 4
     MFMA   (config has "TN")     M <= 64
     dense  ({"dense": True})     any M: dequantize to fp16/bf16, then hipBLASLt GEMM (prefill, big batches)
+    AITER  ({"aiter": True})     any M: AITER's Triton gemm_a16w4 on the same packed weight, when AITER is
+                                 installed and prepare(..., keep_scales=dtype) kept the scales / zeros it needs
 """
 import ctypes, os
 from dataclasses import dataclass
@@ -25,10 +27,13 @@ class Prepared:
     N: int
     K: int
     G: int
+    s: torch.Tensor = None  # [N, K/G] scales in the activation dtype, for the AITER path (optional)
+    z: torch.Tensor = None  # [N, K/G] uint8 zero points for the AITER path (None: 8)
 
 
-def prepare(w, scales, zeros=None):
-    """w [N, K/2] uint8; scales [N, K/G] (bf16/fp16/fp32, stored as bf16); zeros [N, K/G] uint8 or None (= 8)."""
+def prepare(w, scales, zeros=None, keep_scales=None):
+    """w [N, K/2] uint8; scales [N, K/G] (bf16/fp16/fp32, stored as bf16); zeros [N, K/G] uint8 or None (= 8).
+    keep_scales=dtype also keeps scales (in that dtype) and zeros, so the AITER path can be used."""
     N, K = w.shape[0], w.shape[1] * 2
     G = K // scales.shape[1]
     assert w.dtype == torch.uint8 and scales.shape[0] == N
@@ -36,7 +41,16 @@ def prepare(w, scales, zeros=None):
     z = torch.full_like(sb, 8) if zeros is None else zeros.to(torch.int64)
     assert int(z.min()) >= 0 and int(z.max()) <= 15
     meta = ((sb << 16) | z).to(torch.int32).contiguous()  # wraps to int32 bit pattern
-    return Prepared(w.contiguous(), meta, N, K, G)
+    p = Prepared(w.contiguous(), meta, N, K, G)
+    if keep_scales is not None:
+        p.s = scales.to(keep_scales).contiguous()
+        p.z = None if zeros is None else zeros.to(torch.uint8).contiguous()
+    return p
+
+
+def _clone(p):
+    c = lambda t: None if t is None else t.clone()  # noqa: E731
+    return Prepared(p.w.clone(), p.meta.clone(), p.N, p.K, p.G, c(p.s), c(p.z))
 
 
 def default_config(M, N, K, G):
@@ -86,16 +100,17 @@ def configs(K, G):
 
 
 def tune(p, M, reps=20, dtype=torch.bfloat16):
-    """Pick the fastest config for (p, M): GEMV + MFMA configs for M <= 4, MFMA + dense for M <= 64,
-    dense above (not timed).
+    """Pick the fastest config for (p, M). Candidates: GEMV (M <= 4), MFMA (M <= 64), dense (M > 4) and
+    AITER gemm_a16w4 (any M, if usable for p).
     HIP-graph timing over cache-busting weight copies. Returns (config, microseconds)."""
     n_copies = max(2, -(-int(1.0e9) // p.w.numel()))
-    ps = [p] + [Prepared(p.w.clone(), p.meta.clone(), p.N, p.K, p.G) for _ in range(n_copies - 1)]
+    ps = [p] + [_clone(p) for _ in range(n_copies - 1)]
     x = torch.randn(M, p.K, device=p.w.device, dtype=dtype)
     y = torch.empty(M, p.N, device=p.w.device, dtype=dtype)
-    if M > 64:
-        return dict(DENSE), float("nan")  # only the dense path handles M > 64
-    cands = (configs(p.K, p.G) if M <= 4 else []) + mfma_configs(p.N, p.K, p.G) + ([dict(DENSE)] if M > 4 else [])
+    cands = ((configs(p.K, p.G) if M <= 4 else []) + (mfma_configs(p.N, p.K, p.G) if M <= 64 else [])
+             + ([dict(DENSE)] if M > 4 else []) + ([dict(AITER)] if aiter_usable(p, dtype) else []))
+    if M > 256:
+        reps = 5
     best = None
     for cfg in cands:
         for q in ps[:2]:
@@ -170,12 +185,42 @@ def dense(x, p, y=None):
     return torch.matmul(x, wd.t(), out=y)
 
 
+# ---------------------------------------------------------------- AITER path (optional dependency)
+AITER = {"aiter": True}
+_aiter_fn = False  # False: not looked up yet; None: unavailable
+
+
+def _aiter():
+    global _aiter_fn
+    if _aiter_fn is False:
+        try:
+            from aiter.ops.triton.gemm.basic.gemm_a16w4 import gemm_a16w4
+            _aiter_fn = gemm_a16w4
+        except Exception:
+            _aiter_fn = None
+    return _aiter_fn
+
+
+def aiter_usable(p, dtype):
+    return p.s is not None and p.s.dtype == dtype and _aiter() is not None
+
+
+def aiter_gemm(x, p, y=None):
+    out = _aiter()(x, p.w, p.s, p.z)
+    if y is not None:
+        y.copy_(out)
+        return y
+    return out
+
+
 def matmul(x, p, y=None, config=None):
     """y = x @ dequant(W)^T, any M. The config picks the path; without one: GEMV for M <= 4,
     MFMA for M <= 64, dense above."""
     M = x.shape[0]
     if config is not None and config.get("dense"):
         return dense(x, p, y=y)
+    if config is not None and config.get("aiter"):
+        return aiter_gemm(x, p, y=y)
     if config is not None and "TN" in config:
         return mfma(x, p, y=y, config=config)
     if config is not None and "R" in config:
