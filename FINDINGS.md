@@ -248,7 +248,7 @@ range to AITER) is the top fix.
 Open: TTFT at concurrency 16 is ~10% worse (mixed prefill+decode batches in the dense path's weakest
 range) for AWQ; ITL p99 at concurrency 64 for GPTQ; M=4 step time did not improve with MFMA as a tuning candidate (4.66 ms vs 4.72 before).
 
-## 12. Against AITER gemm_a16w4 (vllm-project/vllm#63280), hybrid plugin (in progress), 2026-12-06
+## 12. Against AITER gemm_a16w4 (vllm-project/vllm#63280), hybrid plugin, 2026-12-06
 
 Open PR vllm-project/vllm#63280 adds `AiterW4A16LinearKernel` (AITER's Triton `gemm_a16w4`) as the W4A16
 kernel for GPTQ/AWQ/compressed-tensors on gfx942 when `VLLM_ROCM_USE_AITER=1`; it also routes AWQ through
@@ -283,6 +283,26 @@ pre-compiles every AITER variant it picked and detaches vLLM's kernel object on 
 picks GEMV at M=1, MFMA at 4-16, AITER at 32-128, dense at 1024.
 
 Serving, `VLLM_ROCM_USE_AITER=1` + #63280 (stock = AITER everywhere), same setup as section 11.
-Qwen2.5-7B-Instruct-AWQ stock+AITER: 197 / 741 / 2109 / 3959 tok/s at concurrency 1 / 4 / 16 / 64
-(TPOT 4.86 / 5.26 / 6.11 / 14.01 ms) vs 86 / 340 / 1207 / 2510 for the Triton default: AITER roughly
-doubles stock vLLM, so it, not Triton, is the baseline to beat. Hybrid-plugin runs pending.
+Stock+AITER Qwen-7B: 197 / 741 / 2109 / 3959 tok/s at concurrency 1 / 4 / 16 / 64 vs 86 / 340 / 1207 /
+2510 for the Triton default: AITER roughly doubles stock vLLM, so it, not Triton, is the baseline to beat.
+
+Output tok/s, stock+AITER -> hybrid plugin (+AITER for attention/norms), speedup in brackets:
+
+| model | c=1 | c=4 | c=16 | c=64 |
+|---|---|---|---|---|
+| Qwen2.5-7B AWQ  | 197 -> 279 (1.42x) | 741 -> 864 (1.17x) | 2109 -> 2314 (1.10x) | 3959 -> 4535 (1.15x) |
+| Llama-3.1-8B AWQ | 183 -> 271 (1.48x) | 681 -> 789 (1.16x) | 1778 -> 1930 (1.09x) | 3245 -> 3705 (1.14x) |
+| Llama-3.1-70B AWQ | 28 -> 56 (2.00x) | 111 -> 150 (1.35x) | 257 -> 345 (1.34x) | 415 -> 553 (1.33x) |
+
+TTFT p50 / ITL p99, stock+AITER -> hybrid:
+
+| model | c=1 | c=16 | c=64 |
+|---|---|---|---|
+| Qwen-7B   | 59 -> 60 ms / 5.5 -> 3.7 ms   | 385 -> 313 ms / 7.5 -> 8.0 ms   | 637 -> 603 ms / 195 -> 96 ms |
+| Llama-8B  | 67 -> 60 ms / 5.7 -> 3.7 ms   | 352 -> 272 ms / 10.0 -> 12.9 ms | 841 -> 598 ms / 120 -> 114 ms |
+| Llama-70B | 513 -> 357 ms / 34.9 -> 16.9 ms | 7.1 -> 2.1 s / 42.0 -> 35.8 ms | 16.0 -> 7.9 s / 94 -> 386 ms |
+
+The hybrid beats vLLM+AITER at every model and concurrency: 1.4-2.0x at single-user decode, 1.1-1.35x under
+load, and much lower TTFT on 70B (dense prefill path). Hybrid at c=1 also beats plugin v2 on the Triton
+default (70B: 56 vs 45 tok/s) and removes v2's ITL spikes. Open issue: 70B at c=64 ITL p99 386 ms (median
+TPOT still better, 90 vs 101 ms); likely AITER JIT at M values the warm-up misses (not yet confirmed).
