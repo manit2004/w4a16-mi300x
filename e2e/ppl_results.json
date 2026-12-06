@@ -1,0 +1,31 @@
+{
+ "args": {
+  "model": "/workspace/models/Qwen2.5-7B-Instruct-AWQ",
+  "backends": "bf16,hip,aiter,vllm",
+  "new_tokens": 256,
+  "max_len": 512,
+  "compile": true,
+  "prompt": "Explain in a few paragraphs why the sky is blue.",
+  "out": "ppl_results.json",
+  "ppl_windows": 16,
+  "ppl_text": "/workspace/data/wikitext/wikitext2_test.txt"
+ },
+ "results": {
+  "bf16": {
+   "nll": 2.389791835077588,
+   "ppl": 10.911222372860896
+  },
+  "hip": {
+   "nll": 2.388783659720374,
+   "ppl": 10.90022749066342
+  },
+  "aiter": {
+   "nll": 2.3895783875786396,
+   "ppl": 10.908893648273999
+  },
+  "vllm": {
+   "nll": 2.387489709602177,
+   "ppl": 10.886132261242034
+  }
+ }
+}

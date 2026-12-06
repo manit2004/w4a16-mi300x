@@ -1,0 +1,141 @@
+# W4A16 on MI300X: gap check and AITER profile (2026-12-06)
+
+Hardware: 1x MI300X (gfx942, SR-IOV VF, 304 CUs), ROCm 7.1.1, torch 2.10, Triton 3.6.
+Sources: vLLM and AITER `main` as of 2026-12-06. Synthetic weights, group 128, symmetric.
+Roofline = (int4 weights + bf16 scales) / measured copy bandwidth (~3.9 TB/s).
+
+## 1. Gap check (`bench.py`, `results.json`)
+At M=1 (share of roofline):
+- vLLM dense W4A16 (TritonW4A16LinearKernel): 2-13%, slower than BF16 on every shape.
+- AITER `gemm_a16w4` (not used by vLLM's dense path): 19-42%, 1.1-1.8x faster than BF16.
+- From M of about 64 upward, both are slower than BF16 hipBLASLt.
+
+## 2. AITER profile, L70B gate_up (N=57344, K=8192), M=1
+Kernel trace (`rocprofv3 --kernel-trace`): main kernel 141 us, split-K reduce 9 us; roofline 63 us.
+
+Hardware counters (`counters.sh`; one counter per run, because combining them hung under SR-IOV):
+- DRAM traffic is ideal. FETCH_SIZE equals weights plus scales (242 MB) after calibrating
+  against a plain read of the same buffer; my per-dimension summing reports 2x. No over-fetch.
+- VALU: 5.2 lane-ops per 4-bit value. Spread over all SIMDs, that is about 59 us of pure VALU
+  work, as large as the memory floor. VALUBusy is about 50%.
+- LDS: 0.56 lane-ops per value (Triton's layout shuffle from the unpack layout to the MFMA
+  operand layout).
+
+## 3. Ablation (`ablate.py`): same tiles, grid and config as AITER
+| shape | roof | AITER | load only | load+unpack | full | FMA-GEMV (no MFMA) |
+|---|---|---|---|---|---|---|
+| L70B gate_up | 63 | 150 (42%) | 87 (72%) | 134 (47%) | 175 (36%) | 143 (44%) |
+| L70B down | 32 | 84 (37%) | 35 (91%) | 74 (42%) | 97 (32%) | 74 (42%) |
+| L8B gate_up | 16 | 39 (40%) | 19 (82%) | 38 (42%) | 43 (36%) | 38 (42%) |
+| L8B o | 2.3 | 12 (18%) | 5.9 (38%) | 9.3 (24%) | 10 (22%) | 9.6 (23%) |
+
+Conclusions:
+1. **The bottleneck is the int4 -> bf16 dequant.** Load only reaches 72-91%; adding only the
+   unpack drops it to about 45%. MFMA does not matter: removing it (GEMV) gives the same speed.
+2. Memory access is fine: AITER's tiling can stream weights at 72-91% when it does not dequant.
+3. Small shapes (<10 us) are bound by fixed overhead: even load only reaches 38-46%. Two
+   launches (main kernel plus split-K reduce) and tail effects dominate.
+
+## Design requirements for a faster kernel
+- Dequant in about 1-2 VALU ops per value, not 5: magic-number int4->fp conversion
+  (OR the nibbles into a float's mantissa, then one packed subtract or FMA), packed
+  (`v_pk_*`) math, and folding the zero point into a per-group correction term.
+- Store weights pre-shuffled offline so each lane's loaded bits already sit where the MFMA
+  operand (or the GEMV lane) needs them: no LDS round-trip and no runtime permutes
+  (the Marlin idea).
+- Do the split-K reduction in the same kernel (atomics or a last-block reduce) to remove the
+  second launch on small shapes.
+- Triton could not express the first two; expect HIP or inline asm.
+
+## 4. First HIP kernel (`hip/`), 2026-12-06
+`hip/w4a16_gemv.hip`: GEMV for M=1..4, AITER weight layout, symmetric or with zero points,
+fp16 magic-number dequant + `v_dot2_f32_f16`, full K per block (one launch, no split-K).
+Build `hip/build.sh`; benchmark `hip/bench_hip.py` (best of R x KT x non-temporal per shape).
+Correct on all shapes, M=1..4, both symmetric and with zero points (worst relative error 1.7e-3).
+
+| | M=1 share of roofline | M=1 vs AITER | M=4 vs AITER |
+|---|---|---|---|
+| Llama-8B shapes | 35-58% | 1.44-1.95x | 0.98-1.19x |
+| Llama-70B shapes | 54-71% | 1.71-1.97x | 1.03-1.14x |
+
+Open items: M=1 is still below the 72-91% load-only ceiling. M=2-4 gain little, because the dot cost
+grows with M, so M >= 4 needs an MFMA path with pre-shuffled weights. Small shapes are latency-bound.
+x is converted to fp16 (fails if |x| > 65504).
+
+## 5. End to end: Qwen2.5-7B-Instruct-AWQ, batch 1 decode (`e2e/qwen_decode.py`), 2026-12-06
+Minimal Qwen2 decoder, static KV cache, the whole decode step in one HIP graph, 256 greedy tokens.
+Only the quantized linear kernels differ. vLLM's AWQ kernel is fp16-only, so that run uses fp16.
+
+| backend | tok/s (glue fused with torch.compile) | tok/s (unfused glue) | quantized linears per token |
+|---|---|---|---|
+| vLLM awq_gemm_triton (fp16) | 51 | 43 | 14.4 ms |
+| BF16 dequantized, hipBLASLt | 120 | 84 | 4.1 ms |
+| AITER gemm_a16w4 | 135 | 95 | 3.2 ms |
+| **ours (hip/)** | **179** | **118** | **2.3 ms** |
+
+- Ours: 1.33x AITER, 1.5x BF16, 3.5x vLLM's AWQ path end to end (compiled glue).
+- Glue (norms, RoPE, attention, bf16 lm_head) still costs about 3.3 ms per token here, more than a
+  production engine would spend. With roughly 1 ms of glue, the gap over AITER would be larger
+  (about 3.3 vs 4.2 ms per token).
+- Output is coherent for every backend. Greedy text diverges from the BF16 reference after 28-124
+  tokens through word choices ("such as" vs "like"), from rounding differences: AITER and ours use
+  bf16 scales, the checkpoint has fp16. A perplexity comparison is still to do.
+
+## 6. Quality: WikiText-2 perplexity (`e2e/qwen_decode.py --ppl-windows 16`), Qwen2.5-7B-AWQ
+16 windows of 512 tokens (8,176 predicted tokens): BF16 reference 10.911, ours 10.900, AITER 10.909,
+vLLM AWQ (fp16) 10.886. All within 0.25%, which is rounding noise; storing scales as bf16 costs nothing measurable.
+
+## 7. GEMV v2 and v3 (`hip/w4a16_gemv.hip`; v1 and v2 kept as `_v1`, `_v2`)
+Our v1 kernel profiled at 3.15 VALU lane-ops per value (VALUBusy about 50%). In the main loop:
+- `(w & mask) | magic` compiled to v_and + v_or: a gfx9 VOP3 takes at most one SGPR or literal.
+  Forced a single `v_and_or_b32` with inline asm (mask in an SGPR, magic in a VGPR).
+- Per-thread 64-bit address math. The row index is wave-uniform (readfirstlane), so v3 uses buffer
+  loads with the row offset in an SGPR.
+- v2 and v3: removed the per-pair `v_pk_add` (zero point): accumulate (1024+q)*x and subtract
+  (1024+z)*sum(x) once per 32-value chunk.
+- v3: scale and zero packed into one uint32 per group (`prepare()`), halving metadata loads.
+Main-loop VALU per value: 2.9 (v1) -> 1.98 (v2). M=1 share of roofline (v1 -> v3):
+L70B gate_up 71 -> 88%, down 68 -> 76%, o 54 -> 63%, qkv 56 -> 58%; L8B gate_up 58 -> 69%.
+v3 vs AITER: M=1 1.54-2.28x, M=2 1.29-1.88x, M=4 1.06-1.28x (`hip/bench_hip_v3.json`).
+
+End to end (Qwen2.5-7B-AWQ, batch 1, compiled glue): v3 194 tok/s, AITER 138, BF16 120.
+Quantized linears per token: 1.71 ms (v3), 3.20 ms (AITER).
+
+## 8. MFMA kernel for 4 < M <= 64 (`hip/w4a16_mfma.hip`, `hip/bench_mfma.py`)
+v_mfma_f32_16x16x16f16, no weight pre-shuffle: the same (k_i, k_{i+4}) pair order is used for the
+weights and the activations, because the MFMA only needs A and B to agree on k order. Waves split K;
+partial sums are combined with LDS atomics (one launch). Correct for M = 1..64, all configs (1.7e-3).
+- M=8: beats AITER on 7 of 8 shapes (up to 1.38x) and BF16 on all (up to 2.3x).
+- M=16: mixed, 0.85-1.29x AITER.
+- M=32-64: loses to AITER and BF16 (0.5-0.85x). Interleaving independent MFMA chains changed nothing,
+  so the cause is structural: every block re-reads and re-converts all of x (at M=64, x traffic from
+  L2 is about 8x the weight traffic), and small-N layers get too few waves. The fix is a real GEMM
+  tiling (x staged in LDS and shared by waves that split N, plus split-K across blocks with an
+  in-kernel last-block reduction).
+  Until then, dispatch: M <= 4 GEMV, 5 <= M <= 16 MFMA (per-shape tuned), M > 16 AITER.
+
+## 9. The true bandwidth ceiling, and where v3-v5 stand (`hip/readbw.py`)
+A tuned pure-read HIP kernel (16-byte buffer loads, non-temporal, cycling through 4 GiB so the
+Infinity Cache cannot help) reaches **5.0 TB/s** on large buffers (95% of the 5.3 TB/s spec). The
+3.9 TB/s copy number used as "100%" in the tables above is not the ceiling, so those percentages
+overstate how close we are. Achievable read rate by size: 235 MB 4.96 TB/s, 117 MB 4.76, 59 MB 4.41,
+34 MB 4.09, 29 MB 3.98, 8 MB 2.56 (fixed launch/ramp costs dominate small reads).
+
+M=1 against the read floor for the same bytes (weights + scales): L70B gate_up about 68-73%,
+L70B down 67%, L70B o 61%, L8B gate_up 61%, L8B down 58%, L8B o 59%.
+
+What was tried:
+- Load-only variant of our kernel (same grid and loads, no math) reaches the read floor
+  (L70B gate_up 48.7 us vs 48.8 floor). Memory access is not the limit; arithmetic that does not
+  overlap with the loads is.
+- v4: one shift per dword (high nibbles or-ed unshifted into the mantissa as 1024 + 16 q): within
+  noise of v3.
+- v5: software-pipelined prefetch (`pf` config): helps long-K layers (L70B down 41.6 -> 38.2 us, M=1;
+  2.2x AITER), neutral elsewhere.
+- Forcing 6-8 waves per SIMD on R=8 (`W4A16_WPE`): register spills, 30-70% slower. Left off.
+Run-to-run noise on this virtualized GPU is about 5%.
+
+Next levers: activations pre-converted to the fp16 pair layout (plus per-chunk sums) by the
+producing op (RMSNorm or SiLU*mul), which removes the per-thread x conversion and its registers;
+fusing or overlapping the small per-token kernels in the engine (small layers are latency-bound,
+and 8 MB reads only reach 2.6 TB/s even with no math).

@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "w4a16-vllm"
+version = "0.1.0"
+description = "vLLM plugin: HIP W4A16 kernels for AWQ linear layers on MI300X (gfx942)"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+w4a16 = "w4a16_vllm:register"
+
+[tool.setuptools]
+packages = ["w4a16_vllm"]
