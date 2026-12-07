@@ -29,6 +29,8 @@ AITER within 1.8e-3 relative error. WikiText-2 perplexity on Qwen2.5-7B-AWQ: 10.
 bf16-dequantized reference.
 
 Full numbers, method and dead ends: [FINDINGS.md](FINDINGS.md). Raw results: `vllm/serve_results/`.
+No matching H100 numbers are published yet; the plan for measuring them is in
+[docs/H100_COMPARISON.md](docs/H100_COMPARISON.md).
 
 ## Usage
 
