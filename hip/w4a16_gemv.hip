@@ -66,6 +66,20 @@ __device__ __forceinline__ void x_pairs(u4 xv, h2 out[4]) {
   }
 }
 
+template <int CTRL>
+__device__ __forceinline__ float dpp_f(float x) {
+  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), CTRL, 0xF, 0xF, false));
+}
+__device__ __forceinline__ float wave_sum(float v) {  // sum over the 64 lanes, valid in every lane
+  v += dpp_f<0xB1>(v);   // quad_perm [1,0,3,2]
+  v += dpp_f<0x4E>(v);   // quad_perm [2,3,0,1]
+  v += dpp_f<0x141>(v);  // row_half_mirror
+  v += dpp_f<0x140>(v);  // row_mirror
+  v += __shfl_xor(v, 16);
+  v += __shfl_xor(v, 32);
+  return v;
+}
+
 #define RSRC(p) __builtin_amdgcn_make_buffer_rsrc((void*)(p), (short)0, -1, 0x00020000)
 // gfx940 cache policy bits: 2 = nt (streamed once)
 template <bool NT>
@@ -78,7 +92,9 @@ __device__ __forceinline__ u4 ld_w(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint
 #ifndef W4A16_WPE
 #define W4A16_WPE 1  // experiment knob: minimum waves per SIMD the compiler must fit registers for
 #endif
-template <int M, int R, int KT, int NV, bool NT, bool PF, bool XH>
+// SILU: fused SiLU-and-mul epilogue for a merged gate_up weight (rows [0, N/2) gate, [N/2, N) up):
+// a row-set takes R/2 gate rows and the R/2 matching up rows, and writes y[M, N/2] = silu(g) * u.
+template <int M, int R, int KT, int NV, bool NT, bool PF, bool XH, bool SILU>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(W4A16_WPE))) void w4a16_gemv_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, const uint32_t* __restrict__ meta,
     uint16_t* __restrict__ y, int N, int K, int G) {
@@ -88,7 +104,10 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(W4A16_WPE))
   const int tid = threadIdx.x;
   const int tk = tid % KT;
   const int rs = __builtin_amdgcn_readfirstlane(tid / KT);
-  const int row0 = (blockIdx.x * ROWSETS + rs) * R;
+  const int rsi = blockIdx.x * ROWSETS + rs;  // row-set index
+  const int row0 = rsi * R;
+  constexpr int H = SILU ? R / 2 : R;          // outputs per row-set
+  const int I = N / 2;                         // SILU: output width
   const int KC = K / VPT;
   const int ngroups = K / G;
   const uint32_t row_bytes = (uint32_t)K / 2;
@@ -97,7 +116,9 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(W4A16_WPE))
   uint32_t soff_w[R], soff_m[R];  // wave-uniform row offsets (SGPRs)
 #pragma unroll
   for (int r = 0; r < R; ++r) {
-    const uint32_t row = (uint32_t)min(row0 + r, N - 1);
+    uint32_t row;
+    if constexpr (SILU) row = (uint32_t)(r < H ? min(rsi * H + r, I - 1) : min(I + rsi * H + (r - H), N - 1));
+    else row = (uint32_t)min(row0 + r, N - 1);
     soff_w[r] = row * row_bytes;
     soff_m[r] = row * (uint32_t)ngroups * 4u;
   }
@@ -219,21 +240,26 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(W4A16_WPE))
   for (int m = 0; m < M; ++m)
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      float v = acc[m][r];
-#pragma unroll
-      for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off);
-      acc[m][r] = v;
+      acc[m][r] = wave_sum(acc[m][r]);  // DPP within 16-lane rows + 2 swizzles (was 6 ds_bpermute steps)
     }
   constexpr int WPR = KT / 64;  // waves per row-set
   const int lane = tid % 64, wave = tid / 64;
+  auto store = [&](float (&fin)[M][R]) {
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int r = 0; r < H; ++r) {
+        if constexpr (SILU) {
+          const int gi = rsi * H + r;
+          const float g = fin[m][r], u = fin[m][r + H];
+          if (gi < I) y[(size_t)m * I + gi] = to_out<XH>(g / (1.f + __expf(-g)) * u);
+        } else {
+          if (row0 + r < N) y[(size_t)m * N + row0 + r] = to_out<XH>(fin[m][r]);
+        }
+      }
+  };
   if constexpr (WPR == 1) {
-    if (lane == 0) {
-#pragma unroll
-      for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-          if (row0 + r < N) y[(size_t)m * N + row0 + r] = to_out<XH>(acc[m][r]);
-    }
+    if (lane == 0) store(acc);
   } else {
     __shared__ float sm[4][M * R];
     if (lane == 0) {
@@ -244,6 +270,7 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(W4A16_WPE))
     }
     __syncthreads();
     if (lane == 0 && wave % WPR == 0) {
+      float fin[M][R];
 #pragma unroll
       for (int m = 0; m < M; ++m)
 #pragma unroll
@@ -251,25 +278,33 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(W4A16_WPE))
           float v = 0.f;
 #pragma unroll
           for (int w2 = 0; w2 < WPR; ++w2) v += sm[wave + w2][m * R + r];
-          if (row0 + r < N) y[(size_t)m * N + row0 + r] = to_out<XH>(v);
+          fin[m][r] = v;
         }
+      store(fin);
     }
   }
 }
 
-template <int M, int R, int KT, int NV, bool NT, bool PF, bool XH>
+template <int M, int R, int KT, int NV, bool NT, bool PF, bool XH, bool SILU>
 static hipError_t launch(const void* x, const void* w, const void* meta, void* y, int N, int K, int G,
                          hipStream_t st) {
-  constexpr int rows_per_block = (256 / KT) * R;
-  dim3 grid((N + rows_per_block - 1) / rows_per_block), block(256);
-  hipLaunchKernelGGL((w4a16_gemv_kernel<M, R, KT, NV, NT, PF, XH>), grid, block, 0, st, (const uint16_t*)x,
+  if constexpr (SILU) {
+    if (R < 2) return hipErrorInvalidValue;
+  }
+  constexpr int out_per_rowset = SILU ? (R / 2 > 0 ? R / 2 : 1) : R;
+  const int outs = SILU ? N / 2 : N;
+  const int rowsets = (outs + out_per_rowset - 1) / out_per_rowset;
+  dim3 grid((rowsets + 256 / KT - 1) / (256 / KT)), block(256);
+  hipLaunchKernelGGL((w4a16_gemv_kernel<M, R, KT, NV, NT, PF, XH, SILU>), grid, block, 0, st, (const uint16_t*)x,
                      (const uint8_t*)w, (const uint32_t*)meta, (uint16_t*)y, N, K, G);
   return hipGetLastError();
 }
 
 #define D_XH(M_, R_, KT_, NV_, NT_, PF_) \
-  return xh ? launch<M_, R_, KT_, NV_, NT_, PF_, true>(x, w, meta, y, N, K, G, st) \
-            : launch<M_, R_, KT_, NV_, NT_, PF_, false>(x, w, meta, y, N, K, G, st);
+  if (silu) { return xh ? launch<M_, R_, KT_, NV_, NT_, PF_, true, true>(x, w, meta, y, N, K, G, st) \
+                        : launch<M_, R_, KT_, NV_, NT_, PF_, false, true>(x, w, meta, y, N, K, G, st); } \
+  return xh ? launch<M_, R_, KT_, NV_, NT_, PF_, true, false>(x, w, meta, y, N, K, G, st) \
+            : launch<M_, R_, KT_, NV_, NT_, PF_, false, false>(x, w, meta, y, N, K, G, st);
 #define D_PF(M_, R_, KT_, NV_, NT_) \
   if (pf) { D_XH(M_, R_, KT_, NV_, NT_, true) } else { D_XH(M_, R_, KT_, NV_, NT_, false) }
 #define D_NT(M_, R_, KT_, NV_) \
@@ -283,9 +318,10 @@ static hipError_t launch(const void* x, const void* w, const void* meta, void* y
   switch (R) { case 1: D_KT(M_, 1) case 2: D_KT(M_, 2) case 4: D_KT(M_, 4) case 8: D_KT(M_, 8) \
                default: return hipErrorInvalidValue; }
 
-extern "C" int w4a16_gemv(const void* x, const void* w, const void* meta, void* y, int M, int N, int K,
-                          int G, int R, int KT, int NV, int nt, int pf, int xh, void* stream) {
+static int gemv_dispatch(const void* x, const void* w, const void* meta, void* y, int M, int N, int K, int G,
+                         int R, int KT, int NV, int nt, int pf, int xh, int silu, void* stream) {
   hipStream_t st = (hipStream_t)stream;
+  if (silu && (R < 2 || N % 2)) return (int)hipErrorInvalidValue;
   if (NV != 1 && NV != 2) return (int)hipErrorInvalidValue;
   if (K % (32 * NV) || G % (32 * NV) || K % G) return (int)hipErrorInvalidValue;
   if ((uint64_t)N * (uint64_t)K / 2 >= (1ull << 32)) return (int)hipErrorInvalidValue;
@@ -296,4 +332,15 @@ extern "C" int w4a16_gemv(const void* x, const void* w, const void* meta, void* 
     case 4: D_R(4)
     default: return (int)hipErrorInvalidValue;
   }
+}
+
+extern "C" int w4a16_gemv(const void* x, const void* w, const void* meta, void* y, int M, int N, int K,
+                          int G, int R, int KT, int NV, int nt, int pf, int xh, void* stream) {
+  return gemv_dispatch(x, w, meta, y, M, N, K, G, R, KT, NV, nt, pf, xh, 0, stream);
+}
+
+// y [M, N/2] = silu(x @ W[:N/2]^T) * (x @ W[N/2:]^T) for a merged gate_up weight W [N, K]. R must be >= 2.
+extern "C" int w4a16_gemv_silu(const void* x, const void* w, const void* meta, void* y, int M, int N, int K,
+                               int G, int R, int KT, int NV, int nt, int pf, int xh, void* stream) {
+  return gemv_dispatch(x, w, meta, y, M, N, K, G, R, KT, NV, nt, pf, xh, 1, stream);
 }

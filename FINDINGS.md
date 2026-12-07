@@ -313,3 +313,151 @@ runs: this re-run gives p99 635 ms stock vs 675 ms hybrid. What matters is the s
 stock vs 4.5 s hybrid, p99.9 7.5 s vs 4.4 s, stalls are 48% vs 35% of all waiting time. Throughput in the
 re-run was lower for both (348 vs 483 tok/s, 1.39x; first run 415 vs 553, 1.33x): run-to-run variance,
 ratio holds.
+
+## 13. Toward beating H100 SXM: decode profile, GEMV limits, fusion (2026-12-07)
+
+New machine (same SKU: 1x MI300X SR-IOV VF), new venv: vLLM 0.34.0+rocm100 wheels (bundled ROCm 10 runtime,
+torch 2.13, AITER 0.1.28.post1), #63280 applied. Baseline reproduced within 3% (Qwen-7B AWQ, stock+AITER
+202 / 722 / 2114 / 4078 tok/s, hybrid 280 / 871 / 2317 / 4476 at c = 1 / 4 / 16 / 64;
+`serve_results/repro_qwen7b_aiter_*`).
+
+Target (H100 SXM, 3.35 TB/s): batch-1 weight-read caps are ~650 tok/s (Llama-8B AWQ) and ~81 tok/s (70B AWQ).
+MI300X caps ~1090 and ~135. We were at 271 and 56-59.
+
+### Where a decode step goes (`vllm/profile_decode.py` + `rocprofv3 --kernel-trace` + `vllm/trace_breakdown.py`)
+Batch 1, 1024-token prompt, plugin v3 + AITER:
+
+| | Qwen2.5-7B AWQ (3.14 ms/step) | Llama-3.1-70B AWQ (16.8 ms/step) |
+|---|---|---|
+| our int4 GEMVs | 43% (112 kernels) | 72% (288 kernels) |
+| attention (2 kernels/layer) | 12% | 8% |
+| rope / qkv glue (Triton) | 12% | 5% |
+| add + RMSNorm (2/layer) | 8% | 5% |
+| lm_head (fp16, hipBLASLt wvSplitK) | 6% (4.8 TB/s: at the floor) | 3% |
+| KV-cache write, SiLU*mul | 8% | 5% |
+| idle between kernels | 8% | ~0% |
+
+Every small kernel costs ~5 us on this VF (a 3584-element `add_` in a HIP graph: 5.2 us launch to launch):
+~270 such kernels are ~45% of a Qwen-7B step. The profiler kernel durations are accurate (they match
+standalone timings); it only adds ~1.5 us launch gaps.
+
+70B per-layer GEMVs in the model vs a pure read of the same bytes (~4.9 TB/s): gate_up 84 us (2.85 TB/s),
+down 38 us (3.1), qkv 20 us (2.2), o 17.5 us (1.9). Standalone the same kernels are 15-25% faster
+(gate_up 67-75 us); the gap is not the TLB (same speed rotating 1 GB or 32 GB of weight copies).
+
+### The M=1 GEMV is ALU-bound, and the fast access pattern constrains the fix
+Counters, L70B gate_up M=1 (`rocprofv3 --pmc`, one counter per run): v6 runs 2.45 VALU lane-ops per
+weight with VALUBusy 70%. At the ~1.45 GHz this load runs at, 100% VALU at 5 TB/s is ~2.8 ops per weight.
+Overheads on top of the ~1.1 ops of unpack + dot: x pair conversion and sums per 32-value chunk, a full
+64-lane reduction after every chunk (KT=256 configs: one chunk per thread), scale math per chunk.
+
+Load-only variants of v6 (same grid and loads, no math) show the access pattern matters as much:
+
+| L70B gate_up, load only | KT=256 | KT=128 | KT=64 (one wave per row-set, loops over K) |
+|---|---|---|---|
+| R=1 / 2 / 4 / 8 | 4.6 / 5.1 / 5.0 / 4.8 TB/s | 5.2 / 4.9 / 4.9 / 4.3 | 3.7 / 3.9 / 4.2 / 4.1 |
+
+Full bandwidth needs several waves of a block splitting each row's K and issuing their loads at once.
+
+Kernels tried (all correct, kept as experiments, not in the tuner's candidate set):
+- v7 `w4a16_stream.hip`: persistent waves, ring of D units in flight. Same speed as v6 (0.85-1.05x).
+  The compiler serializes the ring: a conditional refill, a global store or the loop back-edge makes
+  SIInsertWaitcnts emit `s_waitcnt vmcnt(0)`, so at most one batch of D units is in flight. Moving the
+  stores to LDS and making the ring branch-free removed all but the back-edge wait.
+- v8 `w4a16_lds.hip`: x converted once per block into LDS (fp16 pairs + chunk sums, zero-padded, bank-
+  conflict-free), persistent pipelined waves, DPP reduction. VALU down 30% (1.71 ops/weight, VALUBusy 31%),
+  but still ~3.5 TB/s: it uses the one-wave-per-row pattern that caps at ~4.2 TB/s even without math.
+- v9 `w4a16_mf1.hip`: dot products on MFMA at M=1 with a diagonal trick (lane l = n + 16 kq loads chunk
+  4n + kq, so the 4 lanes an MFMA sums share a quantization group; D[n][n] is the group's sum; a second MFMA
+  against ones gives the group's x sum). VALU only unpacks. Correct but 1.3x slower than v6 (91 us):
+  each wave does one unit, and the dependent MFMA chains plus per-unit epilogue serialize.
+  Found on the way: the inline-asm `v_and_or_b32` helper produced wrong nibbles for `wd >> 4` / `wd >> 12`
+  operands in this kernel (plain C is correct; the GEMV/MFMA kernels' uses are unaffected and tested).
+- v6 with the DPP wave reduction instead of 6 `ds_bpermute` steps: 0.97-1.06x (noise). Kept.
+Run-to-run noise on this VF is ~10% for the same kernel at different times, so wins below that need
+interleaved A/B runs (`hip/ab_gemv.py`: old and new .so alternated, best of 4 rounds).
+
+### Fusion
+- **Fused gate_up GEMV + SiLU-and-mul** (`w4a16_gemv_silu`, plugin op `w4a16::linear_silu`, MLP patch for
+  LlamaMLP / Qwen2MLP; `W4A16_FUSE_SILU=0` disables). A row-set takes R/2 gate rows and the matching up rows
+  and writes silu(g) * u: no extra work per weight, half the output writes, one kernel less per layer.
+  Microbench (gate_up + vLLM `silu_and_mul` vs fused): Qwen-7B M=1 33.8 -> 22.9 us, Llama-8B 27.8 -> 20.4,
+  L70B 91.8 -> 78.2 (M=2: 114 -> 92); no gain at M=4 (MFMA path), so the plugin times both per M <= 4 at
+  load and keeps the faster. In the model: Qwen-7B batch-1 decode 3.16 -> 3.02 ms/step.
+- vLLM's rope + KV-cache fusion (`fuse_rope_kvcache`, needs `use_inductor_graph_partition`) runs AITER's
+  `fused_qk_rope_reshape_and_cache`, which requires a bf16/fp8 KV cache: unusable with `--dtype float16`
+  (the comparison's setting). Attention backends: TRITON_ATTN same speed as ROCM_ATTN; ROCM_AITER_FA fails
+  to JIT-build `paged_attention_v1` in this venv.
+- Fusing add+RMSNorm or SiLU into the *consumer* GEMV's prologue would recompute them once per row-set
+  (thousands of times per value) in an ALU-bound kernel; epilogue fusions (like SiLU above) are free.
+
+Serving with plugin v4 (fused gate_up+SiLU, DPP-reduce GEMV) + AITER (`serve_results/v2_*`), output tok/s at
+c = 1 / 4 / 16 / 64, against the section 12 hybrid:
+- Qwen2.5-7B AWQ: 291 / 839 / 2249 / 4471 (was 279-280 / 864-871 / 2314-2317 / 4476-4535): +4% at c=1, rest within noise.
+- Llama-3.1-70B AWQ: 56 / 146 / 338 / 546 (was 56 / 150 / 345 / 553): no change.
+
+### The GPU is power-capped under decode
+`rocm-smi` sampled every 2 s during the 70B serving run: package power sits at the 750 W cap and sclk drops
+from 2.1 GHz to 1.1-1.6 GHz under load (idle samples: 2.1 GHz at 170-215 W). An ALU-bound GEMV slows with the
+clock, which explains most of the 15-25% gap between in-model and standalone kernel times. Lever: fewer
+VALU ops per weight (less power and fewer cycles), e.g. a Marlin-style pre-shuffled layout that feeds MFMA
+directly from loads.
+
+## 14. Mid-M GEMM, MI300X profile vs H100 SXM, plugin v5 (2026-12-07)
+
+H100 SXM numbers: branch `h100-compare` (docs/H100_COMPARISON.md sections 4-5).
+
+### Where MI300X loses (Qwen2.5-7B / Llama-3.1-8B AWQ)
+Pure decode step, ms (`vllm/profile_decode.py`, 1024-token prompts), before this section's kernel:
+
+| | b16 MI300X | b16 H100 | b64 MI300X | b64 H100 |
+|---|---|---|---|---|
+| Qwen-7B | 5.13 | 5.07 | 7.86 | 6.94 |
+| Llama-8B | 5.60 | 5.26 | 12.02 | 9.03 |
+
+Per kernel at batch 64 (eager trace, `cudagraph_mode NONE`): int4 GEMMs 5.1 ms (Qwen) / 7.3 ms (Llama) vs
+H100 3.70 / 4.19; attention 1.4 / 2.8 ms vs H100 1.87 / 3.74 (MI300X ahead). So batch-64 decode lost on the
+M = 64 weight GEMMs only; at batch 16 decode was level, and the serving gap at concurrency 16 comes mostly
+from mixed (prefill) steps: hipBLASLt fp16 runs 550-650 TFLOPS on these shapes at M = 1k-16k (H100 cuBLAS
+~750); PyTorch TunableOp changes nothing (within +-8%); the dequant pass adds 10-25% at M ~1-2k, ~1% at 16k.
+
+Profiling traps (ROCm 10 rocprofv3): kernels launched inside HIP graphs are not traced (use
+`--cc '{"cudagraph_mode":"NONE"}'` for per-kernel time, wall clock from the graph run); `vllm serve` under
+rocprofv3 writes no trace (engine killed by signal before flush) and leaves an orphan EngineCore holding
+~163 GB: hence `vllm/profile_serve_offline.py` (offline closed-loop stand-in) and `profile_summary_rocm.py`.
+
+### `hip/w4a16_gemm.hip`: LDS-staged MFMA GEMM for 4 < M <= 256 (config key "GM")
+x staged once per block in LDS in MFMA A-operand order (+ per-chunk row sums for the zero point), waves
+split N, register ring of PD chunks in flight, split-K with an in-kernel last-block reduction. What it took:
+- **Weight layout.** Row-major w made each wave load 16 rows x 64 B: a load-only skeleton capped at
+  ~1.9 TB/s. Weights (and meta) are re-tiled at load time (`w4a16.tile_for_gemm`: [N/16][K/128][64 lanes]
+  [16 B], one 1 KB contiguous load per wave per chunk): skeleton 3.4-3.6 TB/s. Costs a second copy of the
+  weights (kept only for layers where tuning picks GM).
+- **`__threadfence()` on gfx942 writes back and invalidates the whole L2**: split-K got slower the more it
+  split. Partials now use system-scope relaxed atomic store/load (sc0 sc1) and a system-scope counter
+  (an agent-scope atomic stays in the XCD's own L2: tiles split across XCDs never saw "last").
+- **Compiler bug:** `__builtin_amdgcn_raw_buffer_store_b32` of `acc[..][e]` stored element 0 for every e.
+- **Conditional loads** in the ring (`if (c < c1)`) made the compiler emit `vmcnt(0)` and drain the ring:
+  branch-free padding chunks with scale 0 instead.
+- **One MFMA accumulator chain** at TM = TN = 1 was the largest remaining cost: two chains.
+Ablations (70B gate_up, M = 16): MFMA chain -17 us, staging -5, barrier -5, meta gather ~-10.
+
+Per layer vs the previous best path (our MFMA / AITER / dense): 70B 1.25-1.9x at M = 8-64; Qwen/Llama
+gate_up and down 1.2-1.6x at M = 16-64; small qkv/o layers 0.8x at M <= 16 (tuner keeps the old path),
+~1.0-1.45x at 32-64. Still only 0.7-1.2 TB/s at M = 64-128 (issue-bound; barrier per 128-k chunk).
+
+### Plugin v5 (cache version 5: GM is a tuning candidate for 4 < M <= 256)
+Decode, ms/step: Qwen b16 4.72 (H100 5.07), b64 7.67 (6.94); Llama b16 5.24 (5.26), b64 9.26 (9.03).
+
+Serving (`serve_bench.sh`, `--max-num-batched-tokens 16384`), output tok/s, run 1 / run 2, vs H100 SXM mean:
+
+| model | c=1 | c=4 | c=16 | c=64 |
+|---|---|---|---|---|
+| Qwen2.5-7B, v5 | 295 / 291 | 841 / 840 | 2372 / 2354 | 4447 / 4435 |
+| Qwen2.5-7B, H100 SXM | 224 | 887 | 2715 | 5647 |
+| Llama-3.1-8B, v5 | 295 / 294 | 783 / 773 | 2161 / 2142 | 3879 / 3902 |
+| Llama-3.1-8B, H100 SXM | 228 | 884 | 2507 | 4575 |
+
+vs plugin v4: c=16 +5% (Qwen) / +11% (Llama), c=64 Llama +5%. MI300X leads at c=1 (1.29-1.31x); H100 still
+leads at c=4 (1.05-1.14x), c=16 (1.15-1.17x), c=64 (1.18-1.27x). Remaining gap: mixed (prefill) steps
+(fp16 GEMM efficiency), M = 64 decode GEMMs, and ~270 small per-step kernels at ~5 us each.

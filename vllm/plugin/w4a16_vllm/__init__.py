@@ -27,7 +27,8 @@ M_BUCKETS = (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 1
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))  # editable install
 _HIP_DIR = os.environ.get("W4A16_HIP_DIR", os.path.join(_REPO, "hip"))
 _CACHE_PATH = os.environ.get("W4A16_TUNE_CACHE", os.path.join(_REPO, "vllm", "tune_cache.json"))
-_CACHE_VERSION = 3  # bump when the candidate set changes (v3: AITER gemm_a16w4 + buckets up to 16384)
+_CACHE_VERSION = 5  # bump when the candidate set changes (v5: tiled LDS-staged MFMA GEMM "GM" for 4 < M <= 256)
+SILU_MAX_M = 4      # fused gate_up GEMV + SiLU-and-mul exists for M <= 4
 _lock = threading.Lock()
 _k = None          # the w4a16 module (lazy import)
 _tuned = {}        # "v,N,K,G,M,dtype" -> config
@@ -64,19 +65,51 @@ def _config(N, K, G, M, dtype):
 # ------------------------------------------------------------------ custom op
 @torch.library.custom_op("w4a16::linear", mutates_args=())
 def w4a16_linear(x: torch.Tensor, w: torch.Tensor, meta: torch.Tensor, group_size: int,
-                 s: torch.Tensor | None = None, z: torch.Tensor | None = None) -> torch.Tensor:
+                 s: torch.Tensor | None = None, z: torch.Tensor | None = None,
+                 wt: torch.Tensor | None = None, mt: torch.Tensor | None = None) -> torch.Tensor:
     k = _kernels()
     N, K = w.shape[0], w.shape[1] * 2
-    p = k.Prepared(w, meta, N, K, group_size, s, z)
+    p = k.Prepared(w, meta, N, K, group_size, s, z, wt, mt)
     cfg = _config(N, K, group_size, x.shape[0], x.dtype)
     if cfg is not None and cfg.get("aiter") and not k.aiter_usable(p, x.dtype):
+        cfg = {"dense": True}
+    if cfg is not None and cfg.get("GM") and wt is None:  # tiled copy dropped (never picked at load)
         cfg = {"dense": True}
     return k.matmul(x, p, config=cfg)
 
 
 @w4a16_linear.register_fake
-def _(x, w, meta, group_size, s=None, z=None):
+def _(x, w, meta, group_size, s=None, z=None, wt=None, mt=None):
     return x.new_empty((x.shape[0], w.shape[0]))
+
+
+def _silu_key(N, K, G, M, dtype):
+    return "silu," + _key(N, K, G, M, dtype)
+
+
+@torch.library.custom_op("w4a16::linear_silu", mutates_args=())
+def w4a16_linear_silu(x: torch.Tensor, w: torch.Tensor, meta: torch.Tensor, group_size: int,
+                      s: torch.Tensor | None = None, z: torch.Tensor | None = None,
+                      wt: torch.Tensor | None = None, mt: torch.Tensor | None = None) -> torch.Tensor:
+    """silu(x @ gate^T) * (x @ up^T) for a merged gate_up weight [2I, K]. Small M: one fused GEMV kernel
+    when tuning found it faster; otherwise the tuned linear path followed by vLLM's silu_and_mul."""
+    k = _kernels()
+    N, K = w.shape[0], w.shape[1] * 2
+    M = x.shape[0]
+    p = k.Prepared(w, meta, N, K, group_size, s, z, wt, mt)
+    if M <= SILU_MAX_M:
+        cfg = _tuned.get(_silu_key(N, K, group_size, M, x.dtype))
+        if cfg:
+            return k.gemv_silu(x, p, cfg)
+    y = w4a16_linear(x, w, meta, group_size, s, z, wt, mt)
+    out = y.new_empty((M, N // 2))
+    torch.ops._C.silu_and_mul(out, y)
+    return out
+
+
+@w4a16_linear_silu.register_fake
+def _(x, w, meta, group_size, s=None, z=None, wt=None, mt=None):
+    return x.new_empty((x.shape[0], w.shape[0] // 2))
 
 
 # ------------------------------------------------------------------ checkpoint formats -> ours
@@ -111,11 +144,62 @@ def gptq_to_ours(qweight, scales):
     return _pack_k(q.t()), scales.t().contiguous(), None
 
 
-def _prepare(w, s, z, act_dtype):
+def _time_graph(fn, reps=20):
+    fn(0); torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for i in range(reps):
+            fn(i)
+    g.replay(); torch.cuda.synchronize()
+    st, en = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    t = float("inf")
+    for _ in range(3):
+        st.record(); g.replay(); en.record(); torch.cuda.synchronize()
+        t = min(t, st.elapsed_time(en) / reps * 1e3)
+    return t
+
+
+def _tune_silu(k, p, act_dtype):
+    """For M <= SILU_MAX_M: store the fused gate_up+SiLU config if it beats tuned-linear + silu_and_mul,
+    else an empty dict (meaning: unfused)."""
+    import vllm._custom_ops  # noqa: F401  (registers torch.ops._C.silu_and_mul)
+    new = False
+    for M in range(1, SILU_MAX_M + 1):
+        key = _silu_key(p.N, p.K, p.G, M, act_dtype)
+        if key in _tuned:
+            continue
+        cfg, _ = k.tune_silu(p, M, dtype=act_dtype)
+        n_copies = max(2, -(-int(1.0e9) // p.w.numel()))
+        ps = [p] + [k._clone(p) for _ in range(n_copies - 1)]
+        x = torch.randn(M, p.K, device=p.w.device, dtype=act_dtype)
+        out = torch.empty(M, p.N // 2, device=p.w.device, dtype=act_dtype)
+        gu = torch.empty(M, p.N, device=p.w.device, dtype=act_dtype)
+        lcfg = _config(p.N, p.K, p.G, M, act_dtype)
+        if lcfg is not None and lcfg.get("aiter") and not k.aiter_usable(p, act_dtype):
+            lcfg = {"dense": True}
+
+        def unfused(i):
+            k.matmul(x, ps[i % n_copies], y=gu, config=lcfg)
+            torch.ops._C.silu_and_mul(out, gu)
+
+        def fused(i):
+            k.gemv_silu(x, ps[i % n_copies], cfg, y=out)
+        tu, tf = _time_graph(unfused), _time_graph(fused)
+        _tuned[key] = cfg if tf < tu else {}
+        log.info("w4a16: gate_up+silu N=%d K=%d M=%d: unfused %.1f us, fused %.1f us -> %s",
+                 p.N, p.K, M, tu, tf, "fused" if tf < tu else "unfused")
+        del ps
+        new = True
+    return new
+
+
+def _prepare(w, s, z, act_dtype, gate_up=False):
     k = _kernels()
     p = k.prepare(w, s, z, keep_scales=act_dtype if k._aiter() is not None else None)
     if p.K % 128 or p.G % 128 or p.K % p.G:  # MFMA path needs K, G multiples of 128
         return None
+    if p.N % 16 == 0:
+        k.tile_for_gemm(p)  # GM candidates need the tiled copy; dropped below if no bucket picks GM
     new = False
     for M in M_BUCKETS:
         key = _key(p.N, p.K, p.G, M, act_dtype)
@@ -123,7 +207,13 @@ def _prepare(w, s, z, act_dtype):
             _tuned[key], us = k.tune(p, M, dtype=act_dtype)
             new = True
             log.info("w4a16: tuned N=%d K=%d M=%d %s -> %s (%.1f us)", p.N, p.K, M, act_dtype, _tuned[key], us)
+    if not any((_tuned.get(_key(p.N, p.K, p.G, M, act_dtype)) or {}).get("GM") for M in M_BUCKETS):
+        p.wt = p.mt = None
+    else:
+        k._gemm_scratch(p.w.device)  # split-K scratch allocated now, never during CUDA-graph capture
     _warm_aiter(k, p, act_dtype)
+    if gate_up and p.N % 2 == 0:
+        new = _tune_silu(k, p, act_dtype) or new
     if new:
         with _lock:
             try:
@@ -161,6 +251,8 @@ def _install(layer, p, drop):
     layer.w4a16_meta = torch.nn.Parameter(p.meta, requires_grad=False)
     layer.w4a16_s = None if p.s is None else torch.nn.Parameter(p.s, requires_grad=False)
     layer.w4a16_z = None if p.z is None else torch.nn.Parameter(p.z, requires_grad=False)
+    layer.w4a16_wt = None if p.wt is None else torch.nn.Parameter(p.wt, requires_grad=False)
+    layer.w4a16_mt = None if p.mt is None else torch.nn.Parameter(p.mt, requires_grad=False)
     layer.w4a16_group = p.G
     for name in drop:
         if hasattr(layer, name):
@@ -176,7 +268,7 @@ def _act_dtype(layer, default):
 def _apply_ours(layer, x, bias):
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
     y = torch.ops.w4a16.linear(x2, layer.w4a16_w, layer.w4a16_meta, layer.w4a16_group,
-                               layer.w4a16_s, layer.w4a16_z)
+                               layer.w4a16_s, layer.w4a16_z, layer.w4a16_wt, layer.w4a16_mt)
     if bias is not None:
         y = y + bias
     return y.reshape(*x.shape[:-1], layer.w4a16_w.shape[0])
@@ -204,7 +296,8 @@ def _patch_method(cls, convert, drop, fmt):
         try:
             if _is_4bit_layer(self, layer, fmt):
                 w, s, z = convert(layer)
-                p = _prepare(w, s, z, _act_dtype(layer, layer.scales.dtype))
+                p = _prepare(w, s, z, _act_dtype(layer, layer.scales.dtype),
+                             gate_up=str(getattr(layer, "prefix", "")).endswith("gate_up_proj"))
         except Exception as e:  # never break model loading: fall back to vLLM's kernel for this layer
             log.warning("w4a16: %s layer not converted (%s); using vLLM's path", fmt, e)
             p = None
@@ -225,6 +318,25 @@ def _patch_method(cls, convert, drop, fmt):
     cls.apply = apply
 
 
+def _patch_mlp(cls):
+    """MLP forward: gate_up GEMV + SiLU-and-mul as one op (w4a16::linear_silu) when gate_up is ours."""
+    orig = cls.forward
+
+    def forward(self, x):
+        gu = self.gate_up_proj
+        if not hasattr(gu, "w4a16_w") or getattr(gu, "bias", None) is not None or \
+                type(self.act_fn).__name__ != "SiluAndMul":
+            return orig(self, x)
+        x2 = x.reshape(-1, x.shape[-1]).contiguous()
+        h = torch.ops.w4a16.linear_silu(x2, gu.w4a16_w, gu.w4a16_meta, gu.w4a16_group, gu.w4a16_s, gu.w4a16_z,
+                                        gu.w4a16_wt, gu.w4a16_mt)
+        h = h.reshape(*x.shape[:-1], h.shape[-1])
+        out, _ = self.down_proj(h)
+        return out
+
+    cls.forward = forward
+
+
 def _patch():
     from vllm.model_executor.layers.quantization import auto_awq, auto_gptq
 
@@ -239,6 +351,10 @@ def _patch():
         return gptq_to_ours(l.qweight.data, l.scales.data)
 
     _patch_method(auto_gptq.AutoGPTQLinearMethod, gptq_convert, ("qweight", "qzeros", "scales"), "GPTQ")
+    if os.environ.get("W4A16_FUSE_SILU", "1") == "1":
+        from vllm.model_executor.models import llama, qwen2
+        _patch_mlp(llama.LlamaMLP)
+        _patch_mlp(qwen2.Qwen2MLP)
     _tag_compile_cache()
     log.warning("w4a16: HIP W4A16 kernels enabled for AWQ and GPTQ (4-bit) linear layers")
 

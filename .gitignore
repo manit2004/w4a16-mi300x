@@ -12,3 +12,9 @@ prof_counters/
 *.egg-info/
 # runtime tuning cache (machine-specific)
 vllm/tune_cache.json
+models/
+# raw kernel traces (vllm/profiles/*_trace, dec_*): re-run profile_serve_offline.py / profile_decode.py
+vllm/profiles/*_trace/
+vllm/profiles/dec_*/
+# first serve-under-rocprofv3 attempt: no trace was written (see FINDINGS section 14)
+vllm/profiles/mi300x_qwen7b_*
