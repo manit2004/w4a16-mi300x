@@ -1,0 +1,46 @@
+W1207 09:43:46.517000 13647 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1207 09:43:46.517000 13647 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1207 09:43:46.518000 13647 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+Namespace(subparser='bench', bench_type='serve', dispatch_function=<function BenchmarkServingSubcommand.cmd at 0x78a123505260>, trust_remote_code=False, seed=0, num_prompts=512, dataset_name='random', no_stream=False, dataset_path=None, no_oversample=False, skip_chat_template=False, enable_multimodal_chat=False, disable_shuffle=False, custom_output_len=256, custom_ensure_client_side_data=False, spec_bench_output_len=256, spec_bench_category=None, sharegpt_output_len=None, timed_trace_chunk_hash_size=16, timed_trace_sec_multiplier=1, timed_trace_label_timestamp='timestamp', timed_trace_label_input_length='input_length', timed_trace_label_output_length='output_length', timed_trace_label_hash_ids='hash_ids', blazedit_min_distance=0.0, blazedit_max_distance=1.0, asr_max_audio_len_sec=inf, asr_min_audio_len_sec=0.0, random_input_len=1024, random_output_len=256, random_range_ratio='0.0', random_prefix_len=0, random_batch_size=1, no_reranker=False, random_mm_base_items_per_request=1, random_mm_num_mm_items_range_ratio=0.0, random_mm_limit_mm_per_prompt={'image': 255, 'video': 1}, random_mm_bucket_config={(256, 256, 1): 0.5, (720, 1280, 1): 0.5, (720, 1280, 16): 0.0}, hf_subset=None, hf_split=None, hf_name=None, hf_output_len=None, bfcl_categories=None, prefix_repetition_prefix_len=256, prefix_repetition_suffix_len=256, prefix_repetition_num_prefixes=10, prefix_repetition_output_len=128, speed_bench_dataset_subset='qualitative', speed_bench_output_len=4096, speed_bench_category=None, label=None, backend='vllm', base_url=None, host='127.0.0.1', port=8011, endpoint='/v1/completions', header=None, max_concurrency=64, model='/workspace/models/Llama-3.1-8B-Instruct-AWQ', input_len=None, output_len=None, tokenizer=None, tokenizer_mode='auto', use_beam_search=False, logprobs=None, request_rate=inf, burstiness=1.0, probe_request_rate=0.0, disable_tqdm=False, num_warmups=64, profile=False, save_result=True, save_detailed=True, append_result=False, metadata=None, result_dir='/workspace/w4a16-mi300x/vllm/serve_results', result_filename='h100sxm_llama8b_awq_r2_p0_c64.json', ignore_eos=True, self_timed=None, percentile_metrics='ttft,tpot,itl', metric_percentiles='50,99', goodput=None, request_id_prefix='bench-12c767ea-', top_p=None, top_k=None, min_p=None, temperature=None, frequency_penalty=None, presence_penalty=None, repetition_penalty=None, served_model_name=None, lora_modules=None, lora_assignment='random', ramp_up_strategy=None, ramp_up_start_rps=None, ramp_up_end_rps=None, ready_check_timeout_sec=0, chat_template_kwargs=None, extra_body=None, skip_tokenizer_init=False, insecure=False, plot_timeline=False, timeline_itl_thresholds='25,50', plot_dataset_stats=False, log_config_file=None, logging_config=LoggingConfig(log_level='INFO', formatter='text', configure_logging=True, pylogging_config_file=None))
+(MainProcess pid=13647) INFO 12-07 09:43:52 [utils.py:88] Sampling input_len from [1023, 1023] and output_len from [256, 256]
+[transformers] Ignoring clean_up_tokenization_spaces=True for BPE tokenizer CachedTokenizersBackend. The clean_up_tokenization post-processing step is designed for WordPiece tokenizers and is destructive for BPE (it strips spaces before punctuation). Set clean_up_tokenization_spaces=False to suppress this warning, or set clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output=True to force cleanup anyway.
+WARNING: vllm bench serve no longer sets temperature==0 (greedy) in requests by default. The default will be determined on the server side and can be model/API specific. For the old behavior, include --temperature=0.
+Starting initial single prompt test run...
+Skipping endpoint ready check.
+Warming up with 64 requests...
+  0%|          | 0/64 [00:00<?, ?it/s]  2%|▏         | 1/64 [00:02<02:11,  2.09s/it]100%|██████████| 64/64 [00:02<00:00, 29.74it/s]
+Warmup run completed.
+Starting main benchmark run...
+Traffic request rate: inf
+Burstiness factor: 1.0 (Poisson process)
+Maximum request concurrency: 64
+  0%|          | 0/512 [00:00<?, ?it/s]  0%|          | 1/512 [00:02<20:38,  2.42s/it]  6%|▌         | 29/512 [00:02<00:30, 15.90it/s] 12%|█▎        | 64/512 [00:02<00:11, 40.19it/s] 17%|█▋        | 88/512 [00:05<00:24, 17.19it/s] 20%|██        | 103/512 [00:05<00:20, 19.65it/s] 22%|██▏       | 114/512 [00:06<00:18, 21.65it/s] 24%|██▍       | 123/512 [00:06<00:16, 24.16it/s] 25%|██▌       | 130/512 [00:08<00:37, 10.08it/s] 30%|███       | 156/512 [00:09<00:19, 18.00it/s] 32%|███▏      | 163/512 [00:09<00:20, 16.71it/s] 33%|███▎      | 169/512 [00:09<00:18, 18.68it/s] 34%|███▍      | 174/512 [00:09<00:17, 19.52it/s] 36%|███▌      | 182/512 [00:10<00:13, 23.65it/s] 37%|███▋      | 187/512 [00:10<00:12, 26.04it/s] 38%|███▊      | 192/512 [00:10<00:11, 28.67it/s] 38%|███▊      | 197/512 [00:12<00:44,  7.00it/s] 43%|████▎     | 222/512 [00:12<00:16, 17.93it/s] 45%|████▌     | 232/512 [00:13<00:17, 16.30it/s] 47%|████▋     | 239/512 [00:13<00:15, 17.79it/s] 48%|████▊     | 246/512 [00:14<00:12, 20.86it/s] 49%|████▉     | 252/512 [00:14<00:10, 24.08it/s] 50%|█████     | 258/512 [00:16<00:33,  7.47it/s] 57%|█████▋    | 290/512 [00:16<00:11, 19.88it/s] 59%|█████▊    | 300/512 [00:17<00:12, 16.99it/s] 60%|█████▉    | 307/512 [00:17<00:10, 19.31it/s] 61%|██████▏   | 314/512 [00:18<00:09, 21.37it/s] 62%|██████▎   | 320/512 [00:18<00:07, 24.31it/s] 64%|██████▎   | 326/512 [00:20<00:23,  8.01it/s] 71%|███████   | 363/512 [00:20<00:06, 21.81it/s] 72%|███████▏  | 371/512 [00:21<00:07, 18.38it/s] 74%|███████▎  | 377/512 [00:22<00:07, 18.02it/s] 75%|███████▍  | 382/512 [00:22<00:06, 19.88it/s] 76%|███████▌  | 387/512 [00:24<00:16,  7.57it/s] 86%|████████▌ | 438/512 [00:24<00:02, 26.14it/s] 88%|████████▊ | 452/512 [00:28<00:05, 11.11it/s]100%|██████████| 512/512 [00:28<00:00, 17.86it/s]
+tip: install termplotlib and gnuplot to plot the metrics
+============ Serving Benchmark Result ============
+Successful requests:                     512       
+Failed requests:                         0         
+Maximum request concurrency:             64        
+Benchmark duration (s):                  28.66     
+Total input tokens:                      524288    
+Total generated tokens:                  131072    
+Request throughput (req/s):              17.86     
+Output token throughput (tok/s):         4573.40   
+Peak output token throughput (tok/s):    7296.00   
+Peak concurrent requests:                128.00    
+Total token throughput (tok/s):          22867.01  
+---------------Time to First Token----------------
+Mean TTFT (ms):                          452.27    
+Median TTFT (ms):                        304.21    
+P50 TTFT (ms):                           304.21    
+P99 TTFT (ms):                           1514.03   
+-----Time per Output Token (excl. 1st token)------
+Mean TPOT (ms):                          12.26     
+Median TPOT (ms):                        12.67     
+P50 TPOT (ms):                           12.67     
+P99 TPOT (ms):                           15.21     
+---------------Inter-token Latency----------------
+Mean ITL (ms):                           12.26     
+Median ITL (ms):                         10.09     
+P50 ITL (ms):                            10.09     
+P99 ITL (ms):                            111.05    
+==================================================
