@@ -7,7 +7,7 @@ concurrency sweep on the same models (searched 2026-12-06). The only close publi
 **Status (2026-12-07):** measured on an **H100 SXM** (80 GB HBM3, 700 W), the MI300X's peer by AMD's own
 choice, rather than the H100 PCIe planned in section 2. Qwen2.5-7B AWQ and Llama-3.1-8B AWQ are done
 (two runs each); Llama-3.1-70B is not yet run. Results and the setup are in section 4; the comparison
-table is in section 3.
+table is in section 3; per-layer kernel timings and a per-step profile on H100 are in section 5.
 
 ## 1. Which NVIDIA GPU is the MI300X's equivalent?
 
@@ -255,3 +255,116 @@ Output tok/s, TTFT p50, TPOT p50 and ITL p99 per run (run 1 / run 2):
 - **Cost per million output tokens:** needs the hourly price paid for this instance.
 - **H100 PCIe and H200:** not measured.
 
+
+## 5. H100 SXM per layer and per step (2026-12-07)
+
+Steps 0b and 0c of [MI300X_TUNING_PLAN.md](MI300X_TUNING_PLAN.md).
+
+### Per layer: Machete and Marlin vs the MI300X hybrid (`vllm/kernel_h100.py`, `vllm/kernel_h100.json`)
+
+The NVIDIA counterpart of `kernel_vs_aiter.py`: same 11 layer shapes and M values, uint4 with zero points,
+group 128, fp16 activations, CUDA-graph timing over ≥ 1 GB of weight copies (H100 L2 is 50 MB). Outputs
+match an fp32 reference within 4e-4 (Machete) and 3e-4 (Marlin). Measured H100 read rate: 3.13 TB/s
+(fp16 sum over 4 GiB, 93% of spec). MI300X numbers are from `kernel_vs_aiter.json` on `main`; "MI300X
+hybrid" is the faster of our kernels and AITER per (layer, M), which is what the plugin's tuner picks.
+
+Time in all quantized linear layers of one forward step (per-layer times × layer count), ms:
+
+| model | M | MI300X hybrid | H100 Machete | H100 best of Machete/Marlin | Machete ÷ MI300X | best ÷ MI300X |
+|---|---|---|---|---|---|---|
+| Qwen2.5-7B | 1 | 1.41 | 3.02 | 2.25 | 2.14 | 1.59 |
+| | 4 | 2.32 | 2.95 | 2.17 | 1.27 | 0.93 |
+| | 16 | 2.71 | 2.96 | 2.28 | 1.09 | 0.84 |
+| | 64 | 4.56 | 3.56 | 3.34 | 0.78 | 0.73 |
+| | 256 | 10.75 | 6.08 | 6.08 | 0.57 | 0.57 |
+| | 1024 | 30.98 | 18.45 | 18.45 | 0.60 | 0.60 |
+| Llama-3.1-8B | 1 | 1.37 | 2.44 | 2.06 | 1.79 | 1.51 |
+| | 4 | 2.42 | 2.38 | 1.98 | 0.98 | 0.82 |
+| | 16 | 2.79 | 2.39 | 2.08 | 0.86 | 0.75 |
+| | 64 | 4.84 | 3.41 | 3.07 | 0.70 | 0.63 |
+| | 256 | 12.46 | 5.67 | 5.67 | 0.46 | 0.46 |
+| | 1024 | 28.80 | 18.80 | 18.80 | 0.65 | 0.65 |
+| Llama-3.1-70B | 1 | 11.56 | 20.68 | 15.69 | 1.79 | 1.36 |
+| | 4 | 20.21 | 19.42 | 14.92 | 0.96 | 0.74 |
+| | 16 | 23.71 | 19.45 | 15.73 | 0.82 | 0.66 |
+| | 64 | 50.79 | 24.13 | 24.10 | 0.48 | 0.47 |
+| | 256 | 137.61 | 50.35 | 50.35 | 0.37 | 0.37 |
+| | 1024 | 307.00 | 192.94 | 192.94 | 0.63 | 0.63 |
+
+Ratios above 1: MI300X faster. Per-layer ratios (Machete ÷ MI300X hybrid):
+
+| layer | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 1024 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| qwen7b qkv | 3.00 | 2.33 | 1.80 | 1.73 | 1.59 | 1.28 | 1.35 | 0.75 | 0.63 | 0.53 |
+| qwen7b o | 3.39 | 2.38 | 1.76 | 1.75 | 1.60 | 1.40 | 1.00 | 0.80 | 0.61 | 0.54 |
+| qwen7b gate_up | 1.91 | 1.43 | 1.12 | 1.10 | 1.11 | 0.85 | 0.66 | 0.51 | 0.61 | 0.62 |
+| qwen7b down | 1.90 | 1.47 | 1.19 | 1.08 | 0.81 | 0.76 | 0.69 | 0.51 | 0.48 | 0.59 |
+| llama8b qkv | 2.33 | 1.47 | 1.18 | 1.11 | 1.01 | 0.79 | 1.13 | 0.59 | 0.45 | 0.60 |
+| llama8b gate_up | 1.47 | 1.14 | 0.81 | 0.83 | 0.80 | 0.62 | 0.56 | 0.48 | 0.43 | 0.68 |
+| llama8b down | 2.01 | 1.51 | 1.15 | 1.03 | 0.85 | 0.79 | 0.68 | 0.49 | 0.50 | 0.63 |
+| llama70b qkv | 1.83 | 1.63 | 0.89 | 0.84 | 0.79 | 0.59 | 0.49 | 0.45 | 0.48 | 0.62 |
+| llama70b o | 2.14 | 1.51 | 1.18 | 1.07 | 0.93 | 0.64 | 0.51 | 0.39 | 0.39 | 0.60 |
+| llama70b gate_up | 1.60 | 1.12 | 0.94 | 0.87 | 0.80 | 0.58 | 0.43 | 0.31 | 0.37 | 0.67 |
+| llama70b down | 2.02 | 1.25 | 0.96 | 0.96 | 0.83 | 0.53 | 0.55 | 0.39 | 0.32 | 0.56 |
+
+Findings:
+1. **M = 1-2: MI300X wins every layer**, 1.1-3.4x over Machete. Small layers are latency-bound on H100:
+   Qwen qkv/o take 14.5 µs with Machete for 2-3 µs of reads (15-19% of its read floor).
+2. **M = 4-16: about even with Machete** (7B/8B per step: 0.86-1.27x), behind Marlin (0.75-0.93x).
+3. **M ≥ 64: H100 wins**, 1.3-2.7x per step. Worst at M = 128-256 (0.31-0.63 per layer).
+4. **Marlin is faster than Machete at M ≤ 32 on every layer** (up to 1.6x on small layers), but vLLM 0.34
+   picks Machete for AWQ on Hopper. H100's stock decode GEMMs are not its best: a vLLM change that
+   routes small M to Marlin would make H100 ~20-25% faster on decode GEMMs.
+5. **Even plain fp16 GEMMs are slower on MI300X at large M:** at M = 1024, hipBLASLt on MI300X takes
+   1.4-1.7x as long as cuBLAS on H100 (`fp16_us` in both JSON files), despite 1.32x the spec FLOPS.
+   Qwen gate_up at M = 1024: 530 TFLOPS on MI300X (~41% of 1307) vs 747 on H100 (~76% of 989).
+
+### Per step under serving load (`vllm/profile_h100.sh`, `vllm/profile_summary.py`)
+
+`nsys` on `vllm serve` (same flags as section 4) with `--profiler-config '{"profiler": "cuda"}'`;
+`vllm bench serve --profile` captures each concurrency level after its warm-ups (2 × C prompts, min 8,
+1024 in / 256 out). Kernels inside CUDA graphs are traced per node. Steps are split at the once-per-step
+`_compute_slot_mappings_kernel`; steps longer than 1.5x the median are "mixed" (they carry prompt tokens),
+the rest pure decode. Profiling slows decode steps by ~3-6% (Qwen c=1 step 4.59 ms vs TPOT 4.31 ms
+unprofiled). Summaries: `vllm/profiles/h100sxm_*_summary.json`; traces are not committed (re-run the
+script).
+
+Kernels: Machete (CUTLASS) for all quantized layers, at every M; FlashAttention 3 (`FlashAttnFwdSm90` +
+`FlashAttnFwdCombine`) and `reshape_and_cache_flash` for attention; cuBLAS (`nvjet`) for the fp16 lm_head;
+torch.compile-fused Triton kernels for norms, SiLU·mul and RoPE.
+
+Pure-decode steps, ms per step (share):
+
+| model | conc | step | w4a16 GEMM | attention | idle GPU | lm_head | norm/act/rope | sampling + other |
+|---|---|---|---|---|---|---|---|---|
+| Qwen-7B | 1 | 4.59 | 2.82 (61%) | 0.44 (10%) | 0.71 (15%) | 0.36 (8%) | 0.12 (3%) | 0.16 (4%) |
+| | 16 | 5.07 | 2.85 (56%) | 0.80 (16%) | 0.73 (14%) | 0.37 (7%) | 0.13 (3%) | 0.20 (4%) |
+| | 64 | 6.94 | 3.70 (53%) | 1.87 (27%) | 0.53 (8%) | 0.38 (5%) | 0.14 (2%) | 0.35 (5%) |
+| Llama-8B | 1 | 4.45 | 2.84 (64%) | 0.52 (12%) | 0.59 (13%) | 0.36 (8%) | 0.09 (2%) | 0.09 (2%) |
+| | 16 | 5.26 | 2.86 (54%) | 1.30 (25%) | 0.56 (11%) | 0.36 (7%) | 0.10 (2%) | 0.12 (2%) |
+| | 64 | 9.03 | 4.19 (46%) | 3.74 (41%) | 0.44 (5%) | 0.38 (4%) | 0.11 (1%) | 0.20 (2%) |
+
+Mixed steps (decode + prompt tokens):
+
+| model | conc | share of GPU time | mean step | w4a16 GEMM share |
+|---|---|---|---|---|
+| Qwen-7B | 1 | 4% | 21.7 ms | 47% (46% idle) |
+| | 16 | 19% | 55.9 ms | 90% |
+| | 64 | 40% | 139.6 ms | 93% |
+| Llama-8B | 1 | 3% | 21.6 ms | 54% (39% idle) |
+| | 16 | 20% | 93.4 ms | 91% |
+| | 64 | 37% | 167.3 ms | 92% |
+
+Findings:
+1. **At concurrency 16-64, 20-40% of H100's time is mixed steps, and > 90% of that is the 4-bit GEMM at
+   M ≈ 1000-16384** (Machete is used for prefill too). That is the range where MI300X is 1.5-1.7x slower
+   per layer (dequant + hipBLASLt, and hipBLASLt itself at ~41% of peak). *(Estimate)* At concurrency 16,
+   MI300X's decode GEMMs are about level with H100's (Qwen 1.09x faster, Llama 0.86x), so mixed steps
+   alone, at ~1.6x slower on ~20% of the time, account for most of the 1.17-1.30x serving gap.
+2. **Attention grows to 27% (Qwen) and 41% (Llama) of an H100 decode step at concurrency 64**, as the KV
+   cache estimate predicted (Llama reads 2.3x Qwen's KV per token). MI300X's attention time is not
+   measured yet; it needs the same profile with `rocprofv3`.
+3. **Decode GEMMs are 46-64% of an H100 decode step**; at M = 64 (concurrency 64) H100 is 1.3-1.4x faster
+   per step there.
+4. **H100 idles 0.4-0.7 ms per decode step** (5-15%), even with CUDA graphs: host-side scheduling between
+   steps. The MI300X side should be compared on this too.

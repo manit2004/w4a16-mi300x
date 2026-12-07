@@ -27,6 +27,25 @@ up to M ≈ 65-75 per layer, and MI300X reads 5.0 TB/s (FINDINGS section 9) agai
 spec: about 1.5x at equal software efficiency. For compute-bound prefill MI300X has 1307 vs 989 dense
 fp16 TFLOPS (1.32x).
 
+## Measured on H100 SXM (steps 0b and 0c done, 2026-12-07)
+
+Details: [H100_COMPARISON.md](H100_COMPARISON.md) section 5. What changes the plan:
+
+- **Mixed (prefill) steps are 20-40% of H100's GPU time at concurrency 16-64**, and > 90% of each is the
+  4-bit GEMM at M ≈ 1000-16384. Per layer, MI300X is 1.5-1.7x slower there, and its fp16 hipBLASLt GEMMs
+  run at ~41% of peak against cuBLAS's ~76%. This is likely the largest single cause of the concurrency
+  16 gap, so **the large-M path (step 3 below) moves to first**, with step 1 (dequant) as its quick part.
+- **Decode GEMMs at M = 4-16 are already about level with Machete** (per step 0.86-1.27x); at M = 64 H100
+  is 1.3-1.4x faster. Step 2 stays, after step 3.
+- **Attention is 27% (Qwen) and 41% (Llama) of an H100 decode step at concurrency 64.** Measuring
+  MI300X's attention (step 0a) decides how high step 5 goes.
+- **H100's stock path is not its best:** Marlin beats Machete at M ≤ 32. If vLLM starts routing small M
+  to Marlin, H100 decode GEMMs get ~20-25% faster. Keep a margin at concurrency 1-16.
+
+Revised order: **0a** (MI300X profile, same method with `rocprofv3`) → **1 + 3** (dequant rewrite, then a
+fused int4 GEMM for M ≥ 256 and hipBLASLt tuning) → **5** (attention, if 0a shows MI300X behind there)
+→ **2** (M = 32-256) → **4** (M = 4-16).
+
 ## What a step looks like at each concurrency *(estimate)*
 
 | conc | linear-layer M per step | what dominates |
@@ -69,9 +88,9 @@ Two consequences of the 1024 in / 256 out workload:
     `vllm/bench_vllm.py` offline for pure decode). Bucket kernel time into: our GEMV/MFMA, AITER
     `gemm_a16w4`, dequant, hipBLASLt, attention, norms/RoPE/activation, sampling, and idle gaps. Separate
     pure-decode steps from mixed steps (vLLM step logging or the step's total M).
-0b. **Same breakdown on H100 SXM** with `nsys profile` (this machine can do it now). It shows how much
+0b. **Done** (H100_COMPARISON.md section 5). **Same breakdown on H100 SXM** with `nsys profile`. It shows how much
     of NVIDIA's lead is GEMM (Machete) versus attention versus overhead.
-0c. **Per-layer Machete timings on H100** for the shapes and M values of FINDINGS section 12
+0c. **Done** (`vllm/kernel_h100.json`, H100_COMPARISON.md section 5). **Per-layer Machete timings on H100** for the shapes and M values of FINDINGS section 12
     (`kernel_vs_aiter.py` layout: 11 layers × M = 1..1024). This gives a per-layer, per-M target for
     every MI300X kernel, in microseconds and as a share of each GPU's read floor.
 
@@ -93,7 +112,7 @@ Target: dequant at ≥85% of read + write bandwidth (2.5 B per weight). Measure 
 `hip/` against a pure copy of the same bytes. Expected effect: TTFT and mixed-step time at
 concurrency 16-64, and all of Llama-70B's prefill.
 
-## Step 2: a real GEMM for M = 32-256 (the main kernel lever for concurrency 16-64)
+## Step 2: a real GEMM for M = 32-256 (decode at concurrency 32-64)
 
 Today: our MFMA kernel loses to AITER at M = 32-64 (0.5-0.85x), AITER is used for M = 32-128 and is
 itself weak there, and dense takes over at M ≥ 256 (FINDINGS sections 8 and 12). Machete covers this range
@@ -113,7 +132,7 @@ on H100. Design, from the causes already identified in FINDINGS section 8:
 Target: ≥ 1.2x AITER at every layer for M = 32-128, and at least Machete's share of read floor
 (from 0c) at M = 16-64. Extend upward to M = 256 if it beats dense there.
 
-## Step 3: large M (≥ 256): the mixed and prefill steps
+## Step 3: large M (≥ 256): the mixed and prefill steps (first, per the H100 profile)
 
 3a. **Fused int4 GEMM for M = 256-1024+.** Extend step 2's kernel with larger tiles. At this M the GEMM
     is compute-bound, so the in-register dequant hides behind the MFMAs, and the 2.5 B/weight dequant
@@ -168,9 +187,9 @@ Size this from 0a/0b first; it may matter as much as steps 2-3 at concurrency 16
 
 | milestone | done when |
 |---|---|
-| M0 | 0a-0c measured; steps re-ranked by measured time per concurrency |
+| M0 | 0a-0c measured (0b, 0c done on H100 SXM); steps re-ranked by measured time per concurrency |
 | M1 | dequant kernel at ≥85% of read+write bandwidth; serving re-run |
-| M2 | M = 32-128 kernel ≥ 1.2x AITER on all 11 layers; concurrency 16 ahead of H100 SXM on both models |
-| M3 | fused int4 GEMM for M ≥ 256 (or dense path tuned); concurrency 64 ahead of H100 SXM on both models |
+| M2 | fused int4 GEMM for M ≥ 256 (or dense path + hipBLASLt tuned) at least level with Machete per layer at M = 256-1024; concurrency 16 ahead of H100 SXM on both models |
+| M3 | M = 32-128 kernel ≥ 1.2x AITER on all 11 layers, and attention level with H100's share; concurrency 64 ahead of H100 SXM on both models |
 | M4 | concurrency 4 ahead on Llama-8B; all points ahead by > 5% in both runs; perplexity unchanged |
 | M5 | Llama-70B on both GPUs; then H200 |

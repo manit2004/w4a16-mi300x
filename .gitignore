@@ -1,0 +1,4 @@
+
+# nsys traces from vllm/profile_h100.sh: large, regenerate with the script
+vllm/profiles/*.nsys-rep
+vllm/profiles/*.sqlite

@@ -1,0 +1,92 @@
+{
+ "profiles/h100sxm_qwen7b_c1.sqlite": {
+  "decode": {
+   "steps": 2031,
+   "mean_step_ms": 4.5927044593796165,
+   "share_of_time": 0.9640595386771903,
+   "ms_per_step": {
+    "w4a16 GEMM": 2.8195852181191534,
+    "idle (no kernel running)": 0.708027964549483,
+    "attention": 0.4441544967996061,
+    "lm_head / dense GEMM": 0.35810268242245197,
+    "sampling": 0.12481767257508616,
+    "norm / act / rope (fused)": 0.12028984736582964,
+    "other": 0.039466308714918755
+   }
+  },
+  "mixed": {
+   "steps": 16,
+   "mean_step_ms": 21.733928375,
+   "share_of_time": 0.03594046132280968,
+   "ms_per_step": {
+    "w4a16 GEMM": 10.2183130625,
+    "idle (no kernel running)": 10.0680289375,
+    "attention": 0.682004125,
+    "lm_head / dense GEMM": 0.360063,
+    "norm / act / rope (fused)": 0.233452625,
+    "sampling": 0.1265283125,
+    "other": 0.0613723125
+   }
+  }
+ },
+ "profiles/h100sxm_qwen7b_c16.sqlite": {
+  "decode": {
+   "steps": 508,
+   "mean_step_ms": 5.066988917322835,
+   "share_of_time": 0.8072784957361285,
+   "ms_per_step": {
+    "w4a16 GEMM": 2.852098377952756,
+    "attention": 0.799190218503937,
+    "idle (no kernel running)": 0.7287176023622047,
+    "lm_head / dense GEMM": 0.364982781496063,
+    "sampling": 0.15924904921259841,
+    "norm / act / rope (fused)": 0.13098271062992126,
+    "other": 0.04399946062992126
+   }
+  },
+  "mixed": {
+   "steps": 11,
+   "mean_step_ms": 55.86345272727273,
+   "share_of_time": 0.19272150426387144,
+   "ms_per_step": {
+    "w4a16 GEMM": 50.310010727272726,
+    "attention": 2.3911308181818183,
+    "idle (no kernel running)": 1.7197294545454547,
+    "norm / act / rope (fused)": 0.8462834545454546,
+    "lm_head / dense GEMM": 0.3656958181818182,
+    "sampling": 0.16507481818181818,
+    "other": 0.08137063636363637
+   }
+  }
+ },
+ "profiles/h100sxm_qwen7b_c64.sqlite": {
+  "decode": {
+   "steps": 516,
+   "mean_step_ms": 6.943477529069767,
+   "share_of_time": 0.6015683834235002,
+   "ms_per_step": {
+    "w4a16 GEMM": 3.6958110949612406,
+    "attention": 1.868751046511628,
+    "idle (no kernel running)": 0.5287303604651163,
+    "lm_head / dense GEMM": 0.37615702906976745,
+    "sampling": 0.28394486627906973,
+    "norm / act / rope (fused)": 0.1410118527131783,
+    "other": 0.06744379069767441
+   }
+  },
+  "mixed": {
+   "steps": 17,
+   "mean_step_ms": 139.58752441176472,
+   "share_of_time": 0.3984316165764999,
+   "ms_per_step": {
+    "w4a16 GEMM": 129.40670611764705,
+    "attention": 6.440932823529412,
+    "norm / act / rope (fused)": 2.1863762352941176,
+    "idle (no kernel running)": 0.8166126470588235,
+    "lm_head / dense GEMM": 0.3751795294117647,
+    "sampling": 0.2664354705882353,
+    "other": 0.10545764705882353
+   }
+  }
+ }
+}
